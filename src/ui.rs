@@ -442,7 +442,8 @@ impl Panes {
 }
 fn asset(item: &Item, thumbnail: bool) -> Asset {
     Asset {
-        image: item.id,
+        hash: item.hash,
+        stamp: item.stamp.clone(),
         path: item.path.clone(),
         thumbnail,
     }
@@ -657,7 +658,10 @@ pub fn run(db: Connection, cfg: Config) -> Result<()> {
     execute!(out, EnterAlternateScreen)?;
     let mut term = Terminal::new(CrosstermBackend::new(out))?;
     term.clear()?;
-    let mut pictures = Pictures::new(app.cfg.preview_max_pixels);
+    let mut pictures = Pictures::new(
+        app.cfg.preview_max_pixels,
+        app.cfg.thumbnail_cache_dir.clone(),
+    );
     let mut dirty = true;
     let mut last_size = term.size()?;
     loop {

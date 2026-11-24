@@ -55,8 +55,8 @@ impl fmt::Display for Report {
     }
 }
 
-#[derive(PartialEq)]
-struct Stamp {
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub struct Stamp {
     size: u64,
     modified: String,
 }
@@ -72,6 +72,12 @@ fn stamp(meta: &fs::Metadata) -> Stamp {
             meta.ctime(),
             meta.ctime_nsec()
         ),
+    }
+}
+
+impl Stamp {
+    pub fn matches(&self, metadata: std::io::Result<fs::Metadata>) -> bool {
+        metadata.is_ok_and(|m| stamp(&m) == *self)
     }
 }
 
@@ -290,6 +296,8 @@ pub fn completion(db: &Connection, prefix: &str) -> Result<Option<String>> {
 
 pub struct Item {
     pub id: i64,
+    pub hash: [u8; 32],
+    pub stamp: Stamp,
     pub path: PathBuf,
 }
 impl Item {
@@ -303,8 +311,9 @@ impl Item {
 }
 
 pub fn search(db: &Connection, query: &str, sort: Sort) -> Result<Vec<Item>> {
+    // SQLite takes the bare file columns from the row providing the unique minimum path.
     let mut sql = String::from(
-        "SELECT i.id, min(f.path) FROM images i JOIN files f ON f.image=i.id WHERE f.active=1",
+        "SELECT i.id, min(f.path), i.hash, f.size, f.modified FROM images i JOIN files f ON f.image=i.id WHERE f.active=1",
     );
     let mut args = Vec::new();
     for (n, term) in query.split_whitespace().enumerate() {
@@ -333,6 +342,11 @@ pub fn search(db: &Connection, query: &str, sort: Sort) -> Result<Vec<Item>> {
             let bytes: Vec<u8> = r.get(1)?;
             Ok(Item {
                 id: r.get(0)?,
+                hash: r.get(2)?,
+                stamp: Stamp {
+                    size: r.get(3)?,
+                    modified: r.get(4)?,
+                },
                 path: std::ffi::OsString::from_vec(bytes).into(),
             })
         })?

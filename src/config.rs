@@ -59,6 +59,7 @@ pub enum View {
 pub struct Config {
     pub directories: Vec<PathBuf>,
     pub database: PathBuf,
+    pub thumbnail_cache_dir: Option<PathBuf>,
     pub recursive: bool,
     pub include_hidden: bool,
     pub extensions: Vec<String>,
@@ -75,6 +76,7 @@ impl Default for Config {
         Self {
             directories: vec!["~/Pictures".into()],
             database: PathBuf::new(),
+            thumbnail_cache_dir: None,
             recursive: true,
             include_hidden: false,
             extensions: FORMATS.iter().map(|s| s.to_string()).collect(),
@@ -130,6 +132,12 @@ impl Config {
         } else {
             resolve(&base, &cfg.database)?
         };
+        cfg.thumbnail_cache_dir = match cfg.thumbnail_cache_dir {
+            Some(path) => Some(resolve(&base, &path)?),
+            None => xdg("XDG_CACHE_HOME", ".cache")
+                .ok()
+                .map(|base| base.join("tagfolio")),
+        };
         for ext in &mut cfg.extensions {
             *ext = ext.trim_start_matches('.').to_ascii_lowercase();
             if !FORMATS.contains(&ext.as_str()) {
@@ -158,12 +166,13 @@ mod tests {
         assert!(!Config::load(&path, true)?.watching());
         fs::write(
             &path,
-            "directories=['my photos']\ndatabase='index.sqlite'\nextensions=['.PNG']\n",
+            "directories=['my photos']\ndatabase='index.sqlite'\nthumbnail_cache_dir='thumbs'\nextensions=['.PNG']\n",
         )?;
         let cfg = Config::load(&path, true)?;
         assert_eq!(cfg.directories, [dir.path().join("my photos")]);
         assert_eq!(cfg.database, dir.path().join("index.sqlite"));
         assert_eq!(cfg.extensions, ["png"]);
+        assert_eq!(cfg.thumbnail_cache_dir, Some(dir.path().join("thumbs")));
         fs::write(&path, "recursiv=true")?;
         assert!(Config::load(&path, true).is_err());
         Ok(())

@@ -3,6 +3,7 @@ mod editor;
 mod library;
 mod pictures;
 mod preview;
+mod thumbnail_cache;
 mod ui;
 mod watcher;
 

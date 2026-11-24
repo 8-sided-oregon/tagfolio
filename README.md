@@ -65,6 +65,10 @@ The scanner skips nested symbolic links. It continues past unreadable directorie
 
 See [config.example.toml](config.example.toml) for the complete settings. Paths support `~/` and paths relative to the configuration file. Configure `directories`, `recursive`, `include_hidden`, `extensions`, `watch`, `view`, `preview_panel`, `sort`, `preview_max_pixels`, and the optional `database` path. Set `watch = false` for startup and manual scans only. Older `scan_interval_seconds` settings still load. A positive value enables event watching on Linux and zero disables it. An explicit `watch` setting takes precedence. The sort options are `name` and `newest_added` (most recently indexed content first).
 
+Tagfolio saves thumbnails as you browse. Returning to a page or restarting the app reuses its encoded thumbnails. The cache is keyed by image content, so copies and renames share a thumbnail. The full-image panel loads from the original file.
+
+The thumbnail cache is `$XDG_CACHE_HOME/tagfolio/thumbnails-v1.sqlite3`, defaulting to `~/.cache/tagfolio/thumbnails-v1.sqlite3`. Set `thumbnail_cache_dir` to choose another directory. To reclaim space, close Tagfolio and delete that cache file. Thumbnails regenerate on demand, and tags stay in the library database. If the cache is unavailable, the gallery generates thumbnails in memory.
+
 The default database is `~/.local/share/tagfolio/library.sqlite3`. The config and data locations honor `XDG_CONFIG_HOME` and `XDG_DATA_HOME`. Use a separate database for each independently configured library. To index once from a script or use a different config:
 
 ```sh

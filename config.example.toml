@@ -15,3 +15,5 @@ sort = "name"
 preview_max_pixels = 1400
 # Defaults to $XDG_DATA_HOME/tagfolio/library.sqlite3.
 # database = "~/.local/share/tagfolio/library.sqlite3"
+# Defaults to $XDG_CACHE_HOME/tagfolio, or ~/.cache/tagfolio.
+# thumbnail_cache_dir = "/path/to/thumbnail-cache"

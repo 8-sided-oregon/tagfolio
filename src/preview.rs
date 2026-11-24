@@ -7,8 +7,8 @@ use crossterm::{
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use ratatui::layout::Rect;
 use std::{
-    io::{Cursor, Write},
-    path::Path,
+    fs::File,
+    io::{BufReader, Cursor, Write},
 };
 
 pub struct Preview {
@@ -17,8 +17,8 @@ pub struct Preview {
     png: Vec<u8>,
 }
 impl Preview {
-    pub fn decode(path: &Path, cap: u32) -> Result<Self> {
-        let mut decoder = ImageReader::open(path)?
+    pub fn decode(source: &File, cap: u32) -> Result<Self> {
+        let mut decoder = ImageReader::new(BufReader::new(source))
             .with_guessed_format()?
             .into_decoder()?;
         ensure!(
@@ -38,6 +38,17 @@ impl Preview {
             height: img.height(),
             png: buffer.into_inner(),
         })
+    }
+
+    pub fn png(&self) -> &[u8] {
+        &self.png
+    }
+
+    pub fn from_cached_png(png: Vec<u8>, cap: u32) -> Option<Self> {
+        let (width, height) = ImageReader::with_format(Cursor::new(&png), ImageFormat::Png)
+            .into_dimensions()
+            .ok()?;
+        (width > 0 && height > 0 && width.max(height) <= cap).then_some(Self { width, height, png })
     }
 
     pub fn show(&self, out: &mut impl Write, area: Rect, cell: (f64, f64), id: u32) -> Result<()> {
