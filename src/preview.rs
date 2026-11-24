@@ -18,6 +18,14 @@ pub struct Preview {
 }
 impl Preview {
     pub fn decode(source: &File, cap: u32) -> Result<Self> {
+        Self::render(source, Some(cap))
+    }
+
+    pub fn full_size_png(source: &File) -> Result<Vec<u8>> {
+        Ok(Self::render(source, None)?.png)
+    }
+
+    fn render(source: &File, max_edge: Option<u32>) -> Result<Self> {
         let mut decoder = ImageReader::new(BufReader::new(source))
             .with_guessed_format()?
             .into_decoder()?;
@@ -27,7 +35,9 @@ impl Preview {
         );
         let orientation = decoder.orientation()?;
         let mut img = DynamicImage::from_decoder(decoder)?;
-        if img.width().max(img.height()) > cap {
+        if let Some(cap) = max_edge
+            && img.width().max(img.height()) > cap
+        {
             img = img.thumbnail(cap, cap);
         }
         img.apply_orientation(orientation);

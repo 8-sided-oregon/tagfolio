@@ -1,4 +1,5 @@
 use crate::{
+    clipboard::{Clipboard, CopyKind},
     config::{Config, View},
     editor::Editor,
     library::{self, Item, Report},
@@ -52,6 +53,7 @@ struct Prompt {
     edit: Editor,
 }
 struct App {
+    clipboard: Clipboard,
     db: Connection,
     cfg: Config,
     items: Vec<Item>,
@@ -289,6 +291,21 @@ impl App {
                 }
             }
             K::Char('p') => self.side = !self.side,
+            K::Char('y' | 'Y') => {
+                self.status = match self.items.get(old) {
+                    Some(item) => {
+                        let kind = if code == K::Char('Y')
+                            || key.modifiers.contains(KeyModifiers::SHIFT)
+                        {
+                            CopyKind::Path
+                        } else {
+                            CopyKind::Image
+                        };
+                        self.clipboard.request(kind, &item.path)
+                    }
+                    None => "No image selected".into(),
+                };
+            }
             K::Char('B') => {
                 self.prompt = Some(Prompt {
                     kind: PromptKind::BulkFile,
@@ -449,7 +466,7 @@ fn asset(item: &Item, thumbnail: bool) -> Asset {
     }
 }
 
-const HELP: &str = "Arrows / hjkl   Move through images\nC-n / C-p       Next / previous row\nC-f / C-b       Next / previous image\nC-v / M-v       Page forward / back\nM-< / M->       First / last image\nv               Gallery / filename list\np               Toggle full image panel\n/ or C-s        Search by tag\na / d           Add / remove tags\nB               Bulk tag by filename and directory regex\nt               Read all tags\nr               Rescan directories\nq or C-c        Quit\n\nPrompts: C-a/e start/end, C-b/f move, M-b/f word, C-k kill to end, C-u clear, Tab complete, C-g cancel. M means Alt.\n\nAny key returns to the gallery.";
+const HELP: &str = "Arrows / hjkl   Move through images\nC-n / C-p       Next / previous row\nC-f / C-b       Next / previous image\nC-v / M-v       Page forward / back\nM-< / M->       First / last image\nv               Gallery / filename list\np               Toggle full image panel\ny / Y           Copy image / absolute path\n/ or C-s        Search by tag\na / d           Add / remove tags\nB               Bulk tag by filename and directory regex\nt               Read all tags\nr               Rescan directories\nq or C-c        Quit\n\nPrompts: C-a/e start/end, C-b/f move, M-b/f word, C-k kill to end, C-u clear, Tab complete, C-g cancel. M means Alt.\n\nAny key returns to the gallery.";
 
 fn draw(f: &mut Frame, app: &App, p: &Panes, pictures: &Pictures) {
     let filter = if app.query.is_empty() {
@@ -606,7 +623,9 @@ fn draw(f: &mut Frame, app: &App, p: &Panes, pictures: &Pictures) {
         f.render_widget(Paragraph::new(line).scroll((0, offset)), p.input);
     } else {
         f.render_widget(
-            Paragraph::new("v view  p panel  / search  a/d tags  B bulk tag  ? help  q quit"),
+            Paragraph::new(
+                "v view  p panel  / search  a/d tags  B bulk tag  y/Y copy  ? help  q quit",
+            ),
             p.input,
         );
     }
@@ -633,6 +652,7 @@ pub fn run(db: Connection, cfg: Config) -> Result<()> {
         (None, None)
     };
     let mut app = App {
+        clipboard: Clipboard::new(),
         db,
         view: cfg.view,
         side: cfg.preview_panel,
@@ -666,6 +686,10 @@ pub fn run(db: Connection, cfg: Config) -> Result<()> {
     let mut last_size = term.size()?;
     loop {
         dirty |= app.tick()?;
+        if let Some(status) = app.clipboard.status() {
+            app.status = status;
+            dirty = true;
+        }
         dirty |= pictures.collect();
         let size = term.size()?;
         if size != last_size {

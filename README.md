@@ -41,6 +41,7 @@ Emacs bindings work alongside the arrow keys and existing shortcuts. **C** means
 | First / last image | Home / End, g / G, M-< / M-> |
 | Search or clear search | / or C-s to search, Esc or C-g to clear |
 | Add / remove tags | a / d |
+| Copy the selected image / its absolute path | y / Shift-Y |
 | Read all tags | t, then ↑ / ↓ to scroll |
 | Bulk tag the library | B |
 | Submit / cancel a prompt | Enter / Esc or C-g |
@@ -48,6 +49,8 @@ Emacs bindings work alongside the arrow keys and existing shortcuts. **C** means
 | Move within a prompt | C-a / C-e for start / end, C-b / C-f for characters, M-b / M-f for words |
 | Delete in a prompt | C-d forward, Backspace backward, C-k to end, C-u to clear |
 | Rescan, help, quit | r, ?, q or C-c |
+
+In either view, press **y** to copy the selected image to the system clipboard as a full-resolution PNG. Animated images use their first frame. Press **Shift-Y** to copy the absolute path as plain text. The status line reports when the copy finishes. On X11, install `xclip`. On Wayland, install `wl-clipboard` for `wl-copy`. On macOS, Tagfolio uses the system pasteboard.
 
 ## Bulk tagging
 
