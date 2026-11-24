@@ -42,15 +42,21 @@ Emacs bindings work alongside the arrow keys and existing shortcuts. **C** means
 | Search or clear search | / or C-s to search, Esc or C-g to clear |
 | Add / remove tags | a / d |
 | Copy the selected image / its absolute path | y / Shift-Y |
+| Open the selected file / edit its viewer command | o / Shift-O |
+| Rename the selected file | r |
 | Read all tags | t, then ↑ / ↓ to scroll |
 | Bulk tag the library | B |
 | Submit / cancel a prompt | Enter / Esc or C-g |
 | Complete a tag | Tab |
 | Move within a prompt | C-a / C-e for start / end, C-b / C-f for characters, M-b / M-f for words |
 | Delete in a prompt | C-d forward, Backspace backward, C-k to end, C-u to clear |
-| Rescan, help, quit | r, ?, q or C-c |
+| Rescan, help, quit | Shift-R, ?, q or C-c |
 
 In either view, press **y** to copy the selected image to the system clipboard as a full-resolution PNG. Animated images use their first frame. Press **Shift-Y** to copy the absolute path as plain text. The status line reports when the copy finishes. On X11, install `xclip`. On Wayland, install `wl-clipboard` for `wl-copy`. On macOS, Tagfolio uses the system pasteboard.
+
+Set `IMAGE_VIEWER` in the environment that launches Tagfolio, for example `export IMAGE_VIEWER='feh --auto-zoom'`. Press **o** to launch that viewer with the selected file. **Shift-O** puts the same command in the minibuffer. Edit the program, flags, or path and press **Enter** to run it with `/bin/sh`. Filenames are quoted automatically. For paths containing control characters or invalid UTF-8, the command uses `"$1"` to pass the exact path. **Esc** or **C-g** cancels.
+
+Press **r** to edit the selected filename, including its extension. **Enter** renames that file in its current directory. Existing destination names produce an error and leave the minibuffer open for correction. Tags stay with the image content. The library's extension and hidden-file filters apply to the new name. **Shift-R** rescans manually.
 
 ## Bulk tagging
 
@@ -60,7 +66,7 @@ For example, enter `(?i)^scan_.*\.png$` and then `^Tokyo$` to select PNG scans i
 
 ## Directory indexing
 
-The gallery scans once at startup. On Linux, inotify reports image additions, moves, removals, completed writes, and changes to watched directories. Nearby events share a rescan, and arrivals during a scan queue another pass. An idle library does no periodic rescanning. On other Unix systems, use **r** to refresh after startup. It supports JPEG, PNG, WebP, GIF, and BMP, and displays the first frame of animated files. Scans and preview decoding run in the background. New images appear automatically. Identical files share one gallery entry and tag set. Content hashes let tags follow renames and moves. Removing all copies hides the entry, and scanning the same bytes again restores its tags. A changed file gets the tags associated with its new content.
+The gallery scans once at startup. On Linux, inotify reports image additions, moves, removals, completed writes, and changes to watched directories. Nearby events share a rescan, and arrivals during a scan queue another pass. An idle library does no periodic rescanning. On other Unix systems, use **Shift-R** to refresh after startup. It supports JPEG, PNG, WebP, GIF, and BMP, and displays the first frame of animated files. Scans and preview decoding run in the background. New images appear automatically. Identical files share one gallery entry and tag set. Content hashes let tags follow renames and moves. Removing all copies hides the entry, and scanning the same bytes again restores its tags. A changed file gets the tags associated with its new content.
 
 The scanner skips nested symbolic links. It continues past unreadable directories, files with unrecognized headers, and files changing during a scan. The status line shows the warning count and the first issue. If an image has a recognizable header but cannot be decoded, the preview displays an error and browsing remains available.
 

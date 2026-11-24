@@ -136,7 +136,7 @@ mod platform {
     impl Watcher {
         pub fn new(_: &Config) -> Result<Self> {
             Ok(Self {
-                warning: Some("inotify requires Linux; use r to rescan".into()),
+                warning: Some("inotify requires Linux; use R to rescan".into()),
             })
         }
         pub fn changed(&mut self, _: &Config) -> Result<bool> {

@@ -4,6 +4,7 @@ use crate::{
     editor::Editor,
     library::{self, Item, Report},
     pictures::{Asset, Pictures, Placement},
+    viewer::{self, Viewers},
     watcher::Watcher,
 };
 use anyhow::{Result, ensure};
@@ -24,6 +25,7 @@ use ratatui::{
 use rusqlite::Connection;
 use std::{
     io::{self, IsTerminal},
+    path::PathBuf,
     sync::mpsc::{self, Receiver},
     thread,
     time::{Duration, Instant},
@@ -42,6 +44,8 @@ fn safe(s: &str) -> String {
 
 enum PromptKind {
     Search,
+    Open(PathBuf),
+    Rename(Item),
     Add(i64),
     Remove(i64),
     BulkFile,
@@ -54,6 +58,7 @@ struct Prompt {
 }
 struct App {
     clipboard: Clipboard,
+    viewers: Viewers,
     db: Connection,
     cfg: Config,
     items: Vec<Item>,
@@ -112,7 +117,7 @@ impl App {
                 }
                 Ok(false) => {}
                 Err(e) => {
-                    self.watch_error = Some(format!("inotify: {e:#} · r rescans"));
+                    self.watch_error = Some(format!("inotify: {e:#} · R rescans"));
                     self.watcher = None;
                     return Ok(true);
                 }
@@ -120,6 +125,7 @@ impl App {
         }
         if let Some(rx) = &self.scan {
             match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => {}
                 Ok(res) => {
                     self.status = match res {
                         Ok(report) => match &report.warning {
@@ -136,10 +142,9 @@ impl App {
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.scan = None;
 
-                    self.status = "Scan interrupted · press r to retry".into();
+                    self.status = "Scan interrupted · press R to retry".into();
                     return Ok(true);
                 }
-                Err(mpsc::TryRecvError::Empty) => {}
             }
         } else if self.scan_due.is_some_and(|t| Instant::now() >= t) {
             self.scan_due = None;
@@ -151,6 +156,32 @@ impl App {
     fn submit(&mut self) -> Result<()> {
         let prompt = self.prompt.as_ref().unwrap();
         match prompt.kind {
+            PromptKind::Open(ref path) => {
+                self.viewers.launch(&prompt.edit.text, path)?;
+                self.status = "Launched viewer command".into();
+            }
+            PromptKind::Rename(ref item) => {
+                let target = library::rename_file(item, &prompt.edit.text)?;
+                if target != item.path {
+                    let result = library::record_rename(&mut self.db, &self.cfg, item, &target);
+                    self.prompt = None;
+                    match result {
+                        Ok(()) => {
+                            self.refresh()?;
+                            self.status = format!("Renamed to {}", target.display());
+                        }
+                        Err(e) => {
+                            self.scan_due = Some(Instant::now());
+                            self.status = format!(
+                                "Renamed to {} · reindexing after catalog error: {e:#}",
+                                target.display()
+                            );
+                        }
+                    }
+                    return Ok(());
+                }
+                self.status = "Filename unchanged".into();
+            }
             PromptKind::Search => {
                 let items = library::search(&self.db, &prompt.edit.text, self.cfg.sort)?;
                 self.query = prompt.edit.text.trim().into();
@@ -216,7 +247,13 @@ impl App {
                     self.status = format!("{e:#}");
                 }
             } else if key.code == K::Tab
-                && !matches!(p.kind, PromptKind::BulkFile | PromptKind::BulkDirectory(_))
+                && matches!(
+                    p.kind,
+                    PromptKind::Search
+                        | PromptKind::Add(_)
+                        | PromptKind::Remove(_)
+                        | PromptKind::BulkTags(_)
+                )
             {
                 let before = &p.edit.text[..p.edit.cursor];
                 let start = before.trim_end_matches(|c: char| !c.is_whitespace()).len();
@@ -282,7 +319,43 @@ impl App {
             K::Char('q') => return Ok(false),
             K::Char('?') => self.help = true,
             K::Char('t') => self.tag_scroll = Some(0),
-            K::Char('r') => self.start_scan(),
+            K::Char('R') => self.start_scan(),
+            K::Char('r') if key.modifiers.contains(KeyModifiers::SHIFT) => self.start_scan(),
+            K::Char('r') => {
+                if let Some(item) = self.items.get(old) {
+                    let name = item.path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    self.prompt = Some(Prompt {
+                        kind: PromptKind::Rename(item.clone()),
+                        edit: name.to_owned().into(),
+                    });
+                } else {
+                    self.status = "No image selected".into();
+                }
+            }
+            K::Char('o' | 'O') => {
+                if let Some(item) = self.items.get(old) {
+                    match viewer::command(&item.path) {
+                        Ok(line)
+                            if code == K::Char('O')
+                                || key.modifiers.contains(KeyModifiers::SHIFT) =>
+                        {
+                            self.prompt = Some(Prompt {
+                                kind: PromptKind::Open(item.path.clone()),
+                                edit: line.into(),
+                            });
+                        }
+                        Ok(line) => {
+                            self.status = match self.viewers.launch(&line, &item.path) {
+                                Ok(()) => format!("Opened {}", item.path.display()),
+                                Err(e) => format!("{e:#}"),
+                            };
+                        }
+                        Err(e) => self.status = format!("{e:#}"),
+                    }
+                } else {
+                    self.status = "No image selected".into();
+                }
+            }
             K::Char('v') => {
                 self.view = if self.view == View::Gallery {
                     View::List
@@ -466,7 +539,7 @@ fn asset(item: &Item, thumbnail: bool) -> Asset {
     }
 }
 
-const HELP: &str = "Arrows / hjkl   Move through images\nC-n / C-p       Next / previous row\nC-f / C-b       Next / previous image\nC-v / M-v       Page forward / back\nM-< / M->       First / last image\nv               Gallery / filename list\np               Toggle full image panel\ny / Y           Copy image / absolute path\n/ or C-s        Search by tag\na / d           Add / remove tags\nB               Bulk tag by filename and directory regex\nt               Read all tags\nr               Rescan directories\nq or C-c        Quit\n\nPrompts: C-a/e start/end, C-b/f move, M-b/f word, C-k kill to end, C-u clear, Tab complete, C-g cancel. M means Alt.\n\nAny key returns to the gallery.";
+const HELP: &str = "Arrows / hjkl   Move through images\nC-n / C-p       Next / previous row\nC-f / C-b       Next / previous image\nC-v / M-v       Page forward / back\nM-< / M->       First / last image\nv               Gallery / filename list\np               Toggle full image panel\ny / Y           Copy image / absolute path\n/ or C-s        Search by tag\na / d           Add / remove tags\nB               Bulk tag by filename and directory regex\nt               Read all tags\no / O           Open image / edit viewer command\nr / R           Rename file / rescan directories\nq or C-c        Quit\n\nPrompts: C-a/e start/end, C-b/f move, M-b/f word, C-k kill to end, C-u clear, Tab complete, C-g cancel. M means Alt.\n\nAny key returns to the gallery.";
 
 fn draw(f: &mut Frame, app: &App, p: &Panes, pictures: &Pictures) {
     let filter = if app.query.is_empty() {
@@ -602,6 +675,8 @@ fn draw(f: &mut Frame, app: &App, p: &Panes, pictures: &Pictures) {
     );
     if let Some(prompt) = &app.prompt {
         let label = match &prompt.kind {
+            PromptKind::Open(_) => "Open command".into(),
+            PromptKind::Rename(_) => "Rename file".into(),
             PromptKind::Search => "Search".into(),
             PromptKind::Add(_) => "Add tags".into(),
             PromptKind::Remove(_) => "Remove tags".into(),
@@ -612,19 +687,19 @@ fn draw(f: &mut Frame, app: &App, p: &Panes, pictures: &Pictures) {
         let (before, after) = prompt.edit.text.split_at(prompt.edit.cursor);
         let mut line = Line::from(vec![
             Span::styled(format!("{label} › "), accent(MINT)),
-            Span::raw(before),
+            Span::raw(safe(before)),
             Span::styled("▏", accent(MINT)),
         ]);
         let offset = line
             .width()
             .saturating_sub(p.input.width as usize)
             .min(u16::MAX as usize) as u16;
-        line.push_span(Span::raw(after));
+        line.push_span(Span::raw(safe(after)));
         f.render_widget(Paragraph::new(line).scroll((0, offset)), p.input);
     } else {
         f.render_widget(
             Paragraph::new(
-                "v view  p panel  / search  a/d tags  B bulk tag  y/Y copy  ? help  q quit",
+                "v view  p panel  / search  a/d tags  B bulk tag  o/O open  r rename  y/Y copy  ? help  q quit",
             ),
             p.input,
         );
@@ -646,13 +721,14 @@ pub fn run(db: Connection, cfg: Config) -> Result<()> {
     let (watcher, watch_error) = if cfg.watching() {
         match Watcher::new(&cfg) {
             Ok(w) => (Some(w), None),
-            Err(e) => (None, Some(format!("inotify: {e:#} · r rescans"))),
+            Err(e) => (None, Some(format!("inotify: {e:#} · R rescans"))),
         }
     } else {
         (None, None)
     };
     let mut app = App {
         clipboard: Clipboard::new(),
+        viewers: Viewers::default(),
         db,
         view: cfg.view,
         side: cfg.preview_panel,
@@ -686,6 +762,10 @@ pub fn run(db: Connection, cfg: Config) -> Result<()> {
     let mut last_size = term.size()?;
     loop {
         dirty |= app.tick()?;
+        if let Some(err) = app.viewers.poll() {
+            app.status = err;
+            dirty = true;
+        }
         if let Some(status) = app.clipboard.status() {
             app.status = status;
             dirty = true;

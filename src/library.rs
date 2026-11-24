@@ -26,6 +26,7 @@ pub fn open(path: &Path) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS files(path BLOB PRIMARY KEY, image INTEGER NOT NULL REFERENCES images(id),
             size INTEGER NOT NULL, modified TEXT NOT NULL, active INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS files_by_image ON files(image,active);
+        CREATE TABLE IF NOT EXISTS catalog_revision(id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS tags(name TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS image_tags(image INTEGER NOT NULL REFERENCES images(id),
             tag TEXT NOT NULL REFERENCES tags(name), PRIMARY KEY(image,tag));
@@ -98,7 +99,17 @@ fn fingerprint(path: &Path, before: &Stamp) -> Result<blake3::Hash> {
     Ok(hasher.finalize())
 }
 
-pub fn scan(db: &mut Connection, cfg: &Config) -> Result<Report> {
+const UPSERT_FILE: &str = "INSERT INTO files(path,image,size,modified,active) VALUES (?,?,?,?,?)
+    ON CONFLICT(path) DO UPDATE SET image=excluded.image,size=excluded.size,modified=excluded.modified,active=excluded.active
+    WHERE image!=excluded.image OR size!=excluded.size OR modified!=excluded.modified OR active!=excluded.active";
+
+struct ScannedFile {
+    path: Vec<u8>,
+    stamp: Stamp,
+    identity: Identity,
+}
+
+fn inspect_directories(db: &Connection, cfg: &Config) -> Result<(Report, Vec<ScannedFile>)> {
     let known: HashMap<Vec<u8>, (Stamp, i64)> = db
         .prepare("SELECT path,size,modified,image FROM files")?
         .query_map([], |r| {
@@ -161,17 +172,46 @@ pub fn scan(db: &mut Connection, cfg: &Config) -> Result<Report> {
                 Ok((info, identity))
             };
             match inspect() {
-                Ok((info, identity)) => records.push((key, info, identity)),
+                Ok((info, identity)) => records.push(ScannedFile {
+                    path: key,
+                    stamp: info,
+                    identity,
+                }),
                 Err(e) => report.warn(format!("{}: {e:#}", path.display())),
             }
         }
     }
-    let tx = db.transaction()?;
+    Ok((report, records))
+}
+
+fn catalog_revision(db: &Connection) -> rusqlite::Result<i64> {
+    db.query_row(
+        "SELECT coalesce(max(revision),0) FROM catalog_revision",
+        [],
+        |r| r.get(0),
+    )
+}
+
+pub fn scan(db: &mut Connection, cfg: &Config) -> Result<Report> {
+    // A concurrent rename invalidates a directory walk, even in another Tagfolio process.
+    let (tx, mut report, records) = loop {
+        let before = catalog_revision(db)?;
+        let (report, records) = inspect_directories(db, cfg)?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if before == catalog_revision(&tx)? {
+            break (tx, report, records);
+        }
+    };
     tx.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS scanned_paths(path BLOB PRIMARY KEY) WITHOUT ROWID;
         DELETE FROM scanned_paths;",
     )?;
-    for (path, info, identity) in records {
+    for ScannedFile {
+        path,
+        stamp: info,
+        identity,
+    } in records
+    {
         let id = match identity {
             Identity::Known(id) => id,
             Identity::Digest(hash) => {
@@ -184,10 +224,13 @@ pub fn scan(db: &mut Connection, cfg: &Config) -> Result<Report> {
         };
         tx.prepare_cached("INSERT INTO scanned_paths VALUES (?)")?
             .execute([&path])?;
-        tx.prepare_cached("INSERT INTO files(path,image,size,modified,active) VALUES (?,?,?,?,1)
-            ON CONFLICT(path) DO UPDATE SET image=excluded.image,size=excluded.size,modified=excluded.modified,active=1
-            WHERE image!=excluded.image OR size!=excluded.size OR modified!=excluded.modified OR active!=1")?
-            .execute(params![path,id,info.size,info.modified])?;
+        tx.prepare_cached(UPSERT_FILE)?.execute(params![
+            path,
+            id,
+            info.size,
+            info.modified,
+            true
+        ])?;
         report.files += 1;
     }
     tx.execute(
@@ -294,6 +337,7 @@ pub fn completion(db: &Connection, prefix: &str) -> Result<Option<String>> {
         .optional()?)
 }
 
+#[derive(Clone)]
 pub struct Item {
     pub id: i64,
     pub hash: [u8; 32],
@@ -308,6 +352,77 @@ impl Item {
             .to_string_lossy()
             .into_owned()
     }
+}
+
+pub fn rename_file(item: &Item, name: &str) -> Result<PathBuf> {
+    ensure!(
+        Path::new(name).file_name() == Some(std::ffi::OsStr::new(name)),
+        "enter one filename in the current directory"
+    );
+    let target = item.path.with_file_name(name);
+    ensure!(
+        item.stamp.matches(fs::symlink_metadata(&item.path)),
+        "the selected file changed or moved; rescan with R and select it again"
+    );
+    if target != item.path {
+        rename_exclusive(&item.path, &target).context("Rename failed")?;
+    }
+    Ok(target)
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "redox"
+))]
+fn rename_exclusive(old: &Path, new: &Path) -> Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, old, CWD, new, RenameFlags::NOREPLACE)?;
+    Ok(())
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "redox"
+)))]
+fn rename_exclusive(old: &Path, new: &Path) -> Result<()> {
+    fs::hard_link(old, new)?;
+    fs::remove_file(old).with_context(|| {
+        format!(
+            "created {}, but could not remove the original",
+            new.display()
+        )
+    })
+}
+
+/// Publish both path changes together; the image ID owns the tag associations.
+pub fn record_rename(db: &mut Connection, cfg: &Config, item: &Item, new: &Path) -> Result<()> {
+    let info = stamp(&fs::metadata(new)?);
+    let active = cfg.accepts_extension(new)
+        && (cfg.include_hidden
+            || !new
+                .file_name()
+                .unwrap_or_default()
+                .as_bytes()
+                .starts_with(b"."));
+    let tx = db.transaction()?;
+    tx.execute(
+        "UPDATE files SET active=0 WHERE path=? AND image=?",
+        params![item.path.as_os_str().as_bytes(), item.id],
+    )?;
+    tx.prepare_cached(UPSERT_FILE)?.execute(params![
+        new.as_os_str().as_bytes(),
+        item.id,
+        info.size,
+        info.modified,
+        active
+    ])?;
+    tx.execute("INSERT INTO catalog_revision VALUES(1,1) ON CONFLICT(id) DO UPDATE SET revision=revision+1",[])?;
+    tx.commit()?;
+    Ok(())
 }
 
 pub fn search(db: &Connection, query: &str, sort: Sort) -> Result<Vec<Item>> {
@@ -362,6 +477,52 @@ mod tests {
     use super::*;
     use image::{Rgb, RgbImage};
     use tempfile::tempdir;
+
+    #[test]
+    fn rename_preserves_identity_and_refuses_conflicts_and_stale_sources() -> Result<()> {
+        let dir = tempdir()?;
+        let root = dir.path().join("images");
+        fs::create_dir(&root)?;
+        let old = root.join("old.png");
+        RgbImage::from_pixel(3, 2, Rgb([10, 20, 30])).save(&old)?;
+        let bytes = fs::read(&old)?;
+        let cfg = Config {
+            directories: vec![root.clone()],
+            ..Config::default()
+        };
+        let mut db = open(&dir.path().join("catalog"))?;
+        scan(&mut db, &cfg)?;
+        let item = search(&db, "", Sort::Name)?.pop().unwrap();
+        edit_tags(&mut db, item.id, "night", true)?;
+        let taken = root.join("taken.png");
+        fs::write(&taken, b"occupied")?;
+        std::os::unix::fs::symlink(root.join("absent"), root.join("link.png"))?;
+        for name in [
+            "",
+            "..",
+            ".",
+            "../escape.png",
+            "a/b",
+            "nested/",
+            "taken.png",
+            "link.png",
+        ] {
+            assert!(rename_file(&item, name).is_err(), "accepted {name:?}");
+        }
+        assert_eq!(fs::read(&taken)?, b"occupied");
+        assert_eq!(rename_file(&item, "old.png")?, old);
+        let new = rename_file(&item, "été's new.png")?;
+        record_rename(&mut db, &cfg, &item, &new)?;
+        assert_eq!(fs::read(&new)?, bytes);
+        assert!(!old.exists());
+        let updated = search(&db, "night", Sort::Name)?.pop().unwrap();
+        assert_eq!((updated.id, &updated.path), (item.id, &new));
+        assert!(updated.stamp.matches(fs::metadata(&new)));
+        assert_eq!(catalog_revision(&db)?, 1);
+        fs::write(&new, b"replacement")?;
+        assert!(rename_file(&updated, "stale.png").is_err());
+        Ok(())
+    }
 
     #[test]
     fn tags_follow_content_across_scans_and_restarts() -> Result<()> {

@@ -6,6 +6,7 @@ mod pictures;
 mod preview;
 mod thumbnail_cache;
 mod ui;
+mod viewer;
 mod watcher;
 
 use anyhow::{Context, Result, bail};
