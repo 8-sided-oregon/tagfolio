@@ -1,0 +1,14 @@
+# Add one or more directories. Relative paths start at this file's directory.
+directories = ["~/Pictures"]
+recursive = true
+include_hidden = false
+extensions = ["jpg", "jpeg", "png", "webp", "gif", "bmp"]
+
+# Scan on launch and every 15 seconds. Use 0 for launch/manual scans only.
+scan_interval_seconds = 15
+# Choose "name" or "newest_added".
+sort = "name"
+# Maximum pixel length of the preview's longest edge.
+preview_max_pixels = 1400
+# Defaults to $XDG_DATA_HOME/tagfolio/library.sqlite3.
+# database = "~/.local/share/tagfolio/library.sqlite3"

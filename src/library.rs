@@ -1,0 +1,412 @@
+use crate::config::{Config, Sort};
+use anyhow::{Context, Result, bail, ensure};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt, fs,
+    io::{BufRead, BufReader},
+    os::unix::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::MetadataExt,
+    },
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use walkdir::WalkDir;
+
+pub fn open(path: &Path) -> Result<Connection> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let db =
+        Connection::open(path).with_context(|| format!("opening database {}", path.display()))?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;
+        CREATE TABLE IF NOT EXISTS images(id INTEGER PRIMARY KEY, hash BLOB NOT NULL UNIQUE);
+        CREATE TABLE IF NOT EXISTS files(path BLOB PRIMARY KEY, image INTEGER NOT NULL REFERENCES images(id),
+            size INTEGER NOT NULL, modified TEXT NOT NULL, active INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS files_by_image ON files(image,active);
+        CREATE TABLE IF NOT EXISTS tags(name TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS image_tags(image INTEGER NOT NULL REFERENCES images(id),
+            tag TEXT NOT NULL REFERENCES tags(name), PRIMARY KEY(image,tag));
+        CREATE INDEX IF NOT EXISTS images_by_tag ON image_tags(tag,image);")?;
+    Ok(db)
+}
+
+#[derive(Debug, Default)]
+pub struct Report {
+    pub files: usize,
+    pub warnings: usize,
+    pub warning: Option<String>,
+}
+impl Report {
+    fn warn(&mut self, err: impl fmt::Display) {
+        self.warnings += 1;
+        self.warning.get_or_insert_with(|| err.to_string());
+    }
+}
+impl fmt::Display for Report {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Indexed {} file(s)", self.files)?;
+        if self.warnings > 0 {
+            write!(f, " · {} scan warning(s)", self.warnings)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(PartialEq)]
+struct Stamp {
+    size: u64,
+    modified: String,
+}
+fn stamp(meta: &fs::Metadata) -> Stamp {
+    Stamp {
+        size: meta.len(),
+        modified: format!(
+            "{}:{}:{}:{}:{}:{}",
+            meta.dev(),
+            meta.ino(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.ctime(),
+            meta.ctime_nsec()
+        ),
+    }
+}
+
+enum Identity {
+    Known(i64),
+    Digest(blake3::Hash),
+}
+
+fn fingerprint(path: &Path, before: &Stamp) -> Result<blake3::Hash> {
+    let mut reader = BufReader::new(fs::File::open(path)?);
+    image::guess_format(reader.fill_buf()?).context("unrecognized image header")?;
+    let mut hasher = blake3::Hasher::new();
+    std::io::copy(&mut reader, &mut hasher)?;
+    ensure!(
+        &stamp(&fs::metadata(path)?) == before,
+        "file changed during scan"
+    );
+    Ok(hasher.finalize())
+}
+
+pub fn scan(db: &mut Connection, cfg: &Config) -> Result<Report> {
+    let known: HashMap<Vec<u8>, (Stamp, i64)> = db
+        .prepare("SELECT path,size,modified,image FROM files")?
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                (
+                    Stamp {
+                        size: r.get(1)?,
+                        modified: r.get(2)?,
+                    },
+                    r.get(3)?,
+                ),
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut report = Report::default();
+    let mut seen = HashSet::new();
+    let mut records = Vec::new();
+    // Walk and hash outside the write transaction so the UI can tag during a scan.
+    for root in &cfg.directories {
+        let root = match fs::canonicalize(root) {
+            Ok(p) if p.is_dir() => p,
+            Ok(_) => {
+                report.warn(format!("{} is not a directory", root.display()));
+                continue;
+            }
+            Err(e) => {
+                report.warn(format!("{}: {e}", root.display()));
+                continue;
+            }
+        };
+        let walk = WalkDir::new(root)
+            .max_depth(if cfg.recursive { usize::MAX } else { 1 })
+            .into_iter()
+            .filter_entry(|e| {
+                cfg.include_hidden || e.depth() == 0 || !e.file_name().as_bytes().starts_with(b".")
+            });
+        for entry in walk {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    report.warn(e);
+                    continue;
+                }
+            };
+            let path = entry.path();
+            if !entry.file_type().is_file()
+                || !path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| cfg.extensions.iter().any(|x| x.eq_ignore_ascii_case(ext)))
+            {
+                continue;
+            }
+            let key = path.as_os_str().as_bytes().to_vec();
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            let inspect = || -> Result<_> {
+                let info = stamp(&entry.metadata()?);
+                let identity = match known.get(&key) {
+                    Some((old, id)) if *old == info => Identity::Known(*id),
+                    _ => Identity::Digest(fingerprint(path, &info)?),
+                };
+                Ok((info, identity))
+            };
+            match inspect() {
+                Ok((info, identity)) => records.push((key, info, identity)),
+                Err(e) => report.warn(format!("{}: {e:#}", path.display())),
+            }
+        }
+    }
+    let tx = db.transaction()?;
+    tx.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS scanned_paths(path BLOB PRIMARY KEY) WITHOUT ROWID;
+        DELETE FROM scanned_paths;",
+    )?;
+    for (path, info, identity) in records {
+        let id = match identity {
+            Identity::Known(id) => id,
+            Identity::Digest(hash) => {
+                let bytes = hash.as_bytes().as_slice();
+                tx.prepare_cached("INSERT INTO images(hash) VALUES (?) ON CONFLICT DO NOTHING")?
+                    .execute([bytes])?;
+                tx.prepare_cached("SELECT id FROM images WHERE hash=?")?
+                    .query_row([bytes], |r| r.get(0))?
+            }
+        };
+        tx.prepare_cached("INSERT INTO scanned_paths VALUES (?)")?
+            .execute([&path])?;
+        tx.prepare_cached("INSERT INTO files(path,image,size,modified,active) VALUES (?,?,?,?,1)
+            ON CONFLICT(path) DO UPDATE SET image=excluded.image,size=excluded.size,modified=excluded.modified,active=1
+            WHERE image!=excluded.image OR size!=excluded.size OR modified!=excluded.modified OR active!=1")?
+            .execute(params![path,id,info.size,info.modified])?;
+        report.files += 1;
+    }
+    tx.execute(
+        "UPDATE files SET active=0 WHERE active=1 AND path NOT IN (SELECT path FROM scanned_paths)",
+        [],
+    )?;
+    tx.commit()?;
+    Ok(report)
+}
+
+const CATEGORIES: &[&str] = &["general", "artist", "character", "copyright", "meta"];
+
+pub fn tag_name(raw: &str) -> Result<String> {
+    let raw = raw.to_lowercase();
+    let (category, name) = raw.split_once(':').unwrap_or(("general", &raw));
+    ensure!(
+        CATEGORIES.contains(&category),
+        "unknown tag category {category:?}"
+    );
+    ensure!(
+        !name.is_empty()
+            && !name.starts_with('-')
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || "_-.()".contains(c)),
+        "invalid tag {raw:?}. Use underscores for spaces"
+    );
+    Ok(if category == "general" {
+        name.into()
+    } else {
+        format!("{category}:{name}")
+    })
+}
+
+pub fn edit_tags(db: &mut Connection, image: i64, input: &str, add: bool) -> Result<()> {
+    let tags = input
+        .split_whitespace()
+        .map(tag_name)
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(!tags.is_empty(), "enter at least one tag");
+    let tx = db.transaction()?;
+    for tag in tags {
+        if add {
+            tx.execute("INSERT OR IGNORE INTO tags(name) VALUES (?)", [&tag])?;
+            tx.execute(
+                "INSERT OR IGNORE INTO image_tags(image,tag) VALUES (?,?)",
+                params![image, tag],
+            )?;
+        } else {
+            tx.execute(
+                "DELETE FROM image_tags WHERE image=? AND tag=?",
+                params![image, tag],
+            )?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn tags(db: &Connection, image: i64) -> Result<Vec<String>> {
+    Ok(db
+        .prepare("SELECT tag FROM image_tags WHERE image=? ORDER BY tag")?
+        .query_map([image], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn completion(db: &Connection, prefix: &str) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT name FROM tags WHERE substr(name,1,length(?1))=?1 ORDER BY name LIMIT 1",
+            [prefix.to_lowercase()],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+pub struct Item {
+    pub id: i64,
+    pub path: PathBuf,
+}
+impl Item {
+    pub fn name(&self) -> String {
+        self.path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+pub fn search(db: &Connection, query: &str, sort: Sort) -> Result<Vec<Item>> {
+    let mut sql = String::from(
+        "SELECT i.id, min(f.path) FROM images i JOIN files f ON f.image=i.id WHERE f.active=1",
+    );
+    let mut args = Vec::new();
+    for (n, term) in query.split_whitespace().enumerate() {
+        if n >= 64 {
+            bail!("use at most 64 search terms")
+        }
+        let neg = term.starts_with('-');
+        let term = term.strip_prefix('-').unwrap_or(term);
+        let untagged = term == "is:untagged";
+        sql.push_str(if neg ^ untagged {
+            " AND NOT EXISTS ("
+        } else {
+            " AND EXISTS ("
+        });
+        sql.push_str("SELECT 1 FROM image_tags t WHERE t.image=i.id");
+        if !untagged {
+            args.push(tag_name(term)?);
+            sql.push_str(" AND t.tag=?");
+        }
+        sql.push(')');
+    }
+    sql.push_str(" GROUP BY i.id ORDER BY i.id DESC");
+    let mut items = db
+        .prepare(&sql)?
+        .query_map(params_from_iter(args), |r| {
+            let bytes: Vec<u8> = r.get(1)?;
+            Ok(Item {
+                id: r.get(0)?,
+                path: std::ffi::OsString::from_vec(bytes).into(),
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if matches!(sort, Sort::Name) {
+        items.sort_by_cached_key(|i| (i.name().to_lowercase(), i.path.clone()));
+    }
+    Ok(items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{Rgb, RgbImage};
+    use tempfile::tempdir;
+
+    #[test]
+    fn tags_follow_content_across_scans_and_restarts() -> Result<()> {
+        let tmp = tempdir()?;
+        let root = tmp.path().join("images");
+        fs::create_dir(&root)?;
+        let cfg = Config {
+            directories: vec![root.clone()],
+            database: tmp.path().join("db"),
+            ..Config::default()
+        };
+        let path = root.join("first.png");
+        RgbImage::from_pixel(4, 3, Rgb([90, 40, 20])).save(&path)?;
+        let bytes = fs::read(&path)?;
+        let original_modified = fs::metadata(&path)?.modified()?;
+        let mut db = open(&cfg.database)?;
+        scan(&mut db, &cfg)?;
+        let id = search(&db, "is:untagged", Sort::Name)?[0].id;
+        edit_tags(&mut db, id, "ARTIST:Aya sky general:sky night", true)?;
+        edit_tags(&mut db, id, "night", false)?;
+        assert!(edit_tags(&mut db, id, "rain invalid:tag", true).is_err());
+        assert_eq!(tags(&db, id)?, ["artist:aya", "sky"]);
+        assert_eq!(fs::read(&path)?, bytes);
+        assert_eq!(fs::metadata(&path)?.modified()?, original_modified);
+        drop(db);
+
+        let mut db = open(&cfg.database)?;
+        let moved = root.join("renamed.png");
+        fs::rename(&path, &moved)?;
+        fs::copy(&moved, &path)?;
+        assert_eq!(scan(&mut db, &cfg)?.files, 2);
+        assert_eq!(search(&db, "sky artist:aya -night", Sort::Name)?.len(), 1);
+        assert!(search(&db, "-sky", Sort::Name)?.is_empty());
+        fs::remove_file(&moved)?;
+        RgbImage::from_pixel(4, 3, Rgb([90, 40, 21])).save(&path)?;
+        scan(&mut db, &cfg)?;
+        assert_eq!(search(&db, "is:untagged", Sort::Name)?.len(), 1);
+        assert!(search(&db, "sky", Sort::Name)?.is_empty());
+        fs::write(&moved, bytes)?;
+        scan(&mut db, &cfg)?;
+        assert_eq!(search(&db, "-is:untagged", Sort::Name)?[0].id, id);
+        assert_eq!(completion(&db, "ARTIST:")?.as_deref(), Some("artist:aya"));
+        Ok(())
+    }
+
+    #[test]
+    fn configured_roots_extensions_and_visibility_control_membership() -> Result<()> {
+        let tmp = tempdir()?;
+        let root = tmp.path().join("photos");
+        fs::create_dir_all(root.join("sub"))?;
+        fs::create_dir(root.join(".hidden"))?;
+        for (i, name) in [
+            "main.PNG",
+            "sub/inner.png",
+            ".hidden/hidden.png",
+            ".private.png",
+        ]
+        .iter()
+        .enumerate()
+        {
+            RgbImage::from_pixel(2, 2, Rgb([i as u8, 0, 0]))
+                .save_with_format(root.join(name), image::ImageFormat::Png)?;
+        }
+        fs::write(root.join("broken.png"), "broken")?;
+        fs::write(root.join("skip.txt"), "text")?;
+        std::os::unix::fs::symlink(&root, root.join("sub/loop"))?;
+        let mut cfg = Config {
+            directories: vec![root.clone(), root.clone()],
+            ..Config::default()
+        };
+        let mut db = open(&tmp.path().join("db"))?;
+        let report = scan(&mut db, &cfg)?;
+        assert_eq!((report.files, report.warnings), (2, 1));
+        cfg.recursive = false;
+        assert_eq!(scan(&mut db, &cfg)?.files, 1);
+        cfg.include_hidden = true;
+        cfg.recursive = true;
+        assert_eq!(scan(&mut db, &cfg)?.files, 4);
+        cfg.directories = vec![root.join("sub")];
+        assert_eq!(scan(&mut db, &cfg)?.files, 1);
+        assert_eq!(search(&db, "", Sort::Name)?[0].name(), "inner.png");
+        cfg.extensions = vec!["jpg".into()];
+        scan(&mut db, &cfg)?;
+        assert!(search(&db, "", Sort::Name)?.is_empty());
+        Ok(())
+    }
+}
