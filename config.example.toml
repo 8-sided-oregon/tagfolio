@@ -4,8 +4,11 @@ recursive = true
 include_hidden = false
 extensions = ["jpg", "jpeg", "png", "webp", "gif", "bmp"]
 
-# Scan on launch and every 15 seconds. Use 0 for launch/manual scans only.
-scan_interval_seconds = 15
+# Always scan on launch. On Linux, watch for filesystem changes with inotify.
+watch = true
+# Choose "gallery" for thumbnails or "list" for filenames.
+view = "gallery"
+preview_panel = true
 # Choose "name" or "newest_added".
 sort = "name"
 # Maximum pixel length of the preview's longest edge.

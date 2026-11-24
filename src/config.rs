@@ -47,6 +47,13 @@ pub enum Sort {
     NewestAdded,
 }
 
+#[derive(Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum View {
+    Gallery,
+    List,
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -55,7 +62,10 @@ pub struct Config {
     pub recursive: bool,
     pub include_hidden: bool,
     pub extensions: Vec<String>,
-    pub scan_interval_seconds: u64,
+    pub watch: Option<bool>,
+    pub(crate) scan_interval_seconds: Option<u64>,
+    pub view: View,
+    pub preview_panel: bool,
     pub sort: Sort,
     pub preview_max_pixels: u32,
 }
@@ -68,7 +78,10 @@ impl Default for Config {
             recursive: true,
             include_hidden: false,
             extensions: FORMATS.iter().map(|s| s.to_string()).collect(),
-            scan_interval_seconds: 15,
+            watch: None,
+            scan_interval_seconds: None,
+            view: View::Gallery,
+            preview_panel: true,
             sort: Sort::Name,
             preview_max_pixels: 1400,
         }
@@ -86,6 +99,16 @@ fn resolve(base: &Path, path: &Path) -> Result<PathBuf> {
 }
 
 impl Config {
+    pub fn watching(&self) -> bool {
+        self.watch.unwrap_or(self.scan_interval_seconds != Some(0))
+    }
+
+    pub fn accepts_extension(&self, path: &Path) -> bool {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| self.extensions.iter().any(|x| x.eq_ignore_ascii_case(ext)))
+    }
+
     pub fn load(path: &Path, explicit: bool) -> Result<Self> {
         let mut cfg: Self = match fs::read_to_string(path) {
             Ok(src) => {
@@ -130,7 +153,9 @@ mod tests {
         assert!(Config::load(&path, true).is_err());
         write_example(&path)?;
         assert!(write_example(&path).is_err());
-        assert_eq!(Config::load(&path, true)?.scan_interval_seconds, 15);
+        assert!(Config::load(&path, true)?.watching());
+        fs::write(&path, "scan_interval_seconds = 0")?;
+        assert!(!Config::load(&path, true)?.watching());
         fs::write(
             &path,
             "directories=['my photos']\ndatabase='index.sqlite'\nextensions=['.PNG']\n",

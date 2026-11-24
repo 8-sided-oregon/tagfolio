@@ -1,7 +1,9 @@
 use crate::{
-    config::Config,
+    config::{Config, View},
+    editor::Editor,
     library::{self, Item, Report},
-    preview,
+    pictures::{Asset, Pictures, Placement},
+    watcher::Watcher,
 };
 use anyhow::{Result, ensure};
 use crossterm::{
@@ -21,7 +23,6 @@ use ratatui::{
 use rusqlite::Connection;
 use std::{
     io::{self, IsTerminal},
-    path::PathBuf,
     sync::mpsc::{self, Receiver},
     thread,
     time::{Duration, Instant},
@@ -42,10 +43,13 @@ enum PromptKind {
     Search,
     Add(i64),
     Remove(i64),
+    BulkFile,
+    BulkDirectory(String),
+    BulkTags(Vec<i64>),
 }
 struct Prompt {
     kind: PromptKind,
-    text: String,
+    edit: Editor,
 }
 struct App {
     db: Connection,
@@ -59,7 +63,11 @@ struct App {
     tag_scroll: Option<u16>,
     status: String,
     scan: Option<Receiver<Result<Report>>>,
-    last_scan: Instant,
+    watcher: Option<Watcher>,
+    watch_error: Option<String>,
+    scan_due: Option<Instant>,
+    view: View,
+    side: bool,
 }
 impl App {
     fn refresh(&mut self) -> Result<()> {
@@ -86,7 +94,7 @@ impl App {
         let cfg = self.cfg.clone();
         let (done, rx) = mpsc::channel();
         self.scan = Some(rx);
-        self.status = "Scanning directories…".into();
+
         thread::spawn(move || {
             let result =
                 library::open(&cfg.database).and_then(|mut db| library::scan(&mut db, &cfg));
@@ -94,6 +102,20 @@ impl App {
         });
     }
     fn tick(&mut self) -> Result<bool> {
+        if let Some(watcher) = &mut self.watcher {
+            match watcher.changed(&self.cfg) {
+                Ok(true) => {
+                    self.scan_due
+                        .get_or_insert_with(|| Instant::now() + Duration::from_millis(180));
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    self.watch_error = Some(format!("inotify: {e:#} · r rescans"));
+                    self.watcher = None;
+                    return Ok(true);
+                }
+            }
+        }
         if let Some(rx) = &self.scan {
             match rx.try_recv() {
                 Ok(res) => {
@@ -105,21 +127,20 @@ impl App {
                         Err(err) => format!("Scan failed · {err:#}"),
                     };
                     self.scan = None;
-                    self.last_scan = Instant::now();
+
                     self.refresh()?;
                     return Ok(true);
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.scan = None;
-                    self.last_scan = Instant::now();
+
                     self.status = "Scan interrupted · press r to retry".into();
                     return Ok(true);
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
-        } else if self.cfg.scan_interval_seconds > 0
-            && self.last_scan.elapsed() >= Duration::from_secs(self.cfg.scan_interval_seconds)
-        {
+        } else if self.scan_due.is_some_and(|t| Instant::now() >= t) {
+            self.scan_due = None;
             self.start_scan();
             return Ok(true);
         }
@@ -129,18 +150,45 @@ impl App {
         let prompt = self.prompt.as_ref().unwrap();
         match prompt.kind {
             PromptKind::Search => {
-                let items = library::search(&self.db, &prompt.text, self.cfg.sort)?;
-                self.query = prompt.text.trim().into();
+                let items = library::search(&self.db, &prompt.edit.text, self.cfg.sort)?;
+                self.query = prompt.edit.text.trim().into();
                 self.items = items;
                 self.index = 0;
                 self.load_tags()?;
                 self.status = format!("{} matching images", self.items.len());
             }
+            PromptKind::BulkFile => {
+                let file = prompt.edit.text.clone();
+                regex::Regex::new(&file)
+                    .map_err(|e| anyhow::anyhow!("Invalid filename regex: {e}"))?;
+                self.prompt = Some(Prompt {
+                    kind: PromptKind::BulkDirectory(file),
+                    edit: Editor::default(),
+                });
+                return Ok(());
+            }
+            PromptKind::BulkDirectory(ref file) => {
+                let ids = library::regex_images(&self.db, file, &prompt.edit.text)?;
+                ensure!(
+                    !ids.is_empty(),
+                    "No matches in the library. Edit the directory regex or cancel with C-g."
+                );
+                self.prompt = Some(Prompt {
+                    kind: PromptKind::BulkTags(ids),
+                    edit: Editor::default(),
+                });
+                return Ok(());
+            }
+            PromptKind::BulkTags(ref ids) => {
+                library::edit_many(&mut self.db, ids, &prompt.edit.text, true)?;
+                self.status = format!("Tagged {} matching images", ids.len());
+                self.refresh()?;
+            }
             PromptKind::Add(id) | PromptKind::Remove(id) => {
                 library::edit_tags(
                     &mut self.db,
                     id,
-                    &prompt.text,
+                    &prompt.edit.text,
                     matches!(prompt.kind, PromptKind::Add(_)),
                 )?;
                 self.refresh()?;
@@ -150,62 +198,71 @@ impl App {
         self.prompt = None;
         Ok(())
     }
-    fn key(&mut self, key: KeyEvent, page: usize) -> Result<bool> {
-        if key.code == K::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+    fn key(&mut self, key: KeyEvent, cols: usize, page: usize) -> Result<bool> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let cancel = key.code == K::Esc || (ctrl && key.code == K::Char('g'));
+        if ctrl && key.code == K::Char('c') {
             return Ok(false);
         }
         if let Some(p) = &mut self.prompt {
-            match key.code {
-                K::Esc => self.prompt = None,
-                K::Enter => {
-                    if let Err(err) = self.submit() {
-                        self.status = err.to_string();
-                    }
+            if cancel {
+                self.prompt = None;
+                self.status.clear();
+            } else if key.code == K::Enter {
+                if let Err(e) = self.submit() {
+                    self.status = format!("{e:#}");
                 }
-                K::Backspace => {
-                    p.text.pop();
-                }
-                K::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => p.text.clear(),
-                K::Char(ch)
-                    if !ch.is_control()
-                        && !key
-                            .modifiers
-                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                {
-                    p.text.push(ch)
-                }
-                K::Tab => {
-                    let start = p
+            } else if key.code == K::Tab
+                && !matches!(p.kind, PromptKind::BulkFile | PromptKind::BulkDirectory(_))
+            {
+                let before = &p.edit.text[..p.edit.cursor];
+                let start = before.trim_end_matches(|c: char| !c.is_whitespace()).len();
+                let term = &before[start..];
+                let neg =
+                    usize::from(matches!(p.kind, PromptKind::Search) && term.starts_with('-'));
+                let prefix = &term[neg..];
+                let found = if matches!(p.kind, PromptKind::Remove(_)) {
+                    self.tags
+                        .iter()
+                        .find(|s| s.starts_with(&prefix.to_lowercase()))
+                        .cloned()
+                } else {
+                    library::completion(&self.db, prefix)?
+                };
+                if let Some(tag) = found {
+                    let tail = &p.edit.text[p.edit.cursor..];
+                    let end = p.edit.cursor + tail.find(char::is_whitespace).unwrap_or(tail.len());
+                    p.edit
                         .text
-                        .rfind(char::is_whitespace)
-                        .map_or(0, |i| i + p.text[i..].chars().next().unwrap().len_utf8());
-                    let term = &p.text[start..];
-                    let exclude = matches!(p.kind, PromptKind::Search) && term.starts_with('-');
-                    let prefix = &term[usize::from(exclude)..];
-                    let found = if matches!(p.kind, PromptKind::Remove(_)) {
-                        self.tags
-                            .iter()
-                            .find(|s| s.starts_with(&prefix.to_lowercase()))
-                            .cloned()
-                    } else {
-                        library::completion(&self.db, prefix)?
-                    };
-                    if let Some(tag) = found {
-                        p.text.truncate(start + usize::from(exclude));
-                        p.text.push_str(&tag);
-                        p.text.push(' ');
-                    }
+                        .replace_range(start + neg..end, &format!("{tag} "));
+                    p.edit.cursor = start + neg + tag.len() + 1;
                 }
-                _ => {}
+            } else {
+                p.edit.edit(key);
             }
             return Ok(true);
         }
+        let code = match (ctrl, alt, key.code) {
+            (true, _, K::Char('n')) => K::Down,
+            (true, _, K::Char('p')) => K::Up,
+            (true, _, K::Char('f')) => K::Right,
+            (true, _, K::Char('b')) => K::Left,
+            (true, _, K::Char('v')) => K::PageDown,
+            (_, true, K::Char('v')) => K::PageUp,
+            (_, true, K::Char('<')) => K::Home,
+            (_, true, K::Char('>')) => K::End,
+            (true, _, K::Char('s')) => K::Char('/'),
+            (true, _, K::Char('g')) => K::Esc,
+            (true, _, _) | (_, true, _) => return Ok(true),
+            (_, _, code) => code,
+        };
         if self.help {
             self.help = false;
             return Ok(true);
         }
         if let Some(top) = &mut self.tag_scroll {
-            match key.code {
+            match code {
                 K::Down | K::Char('j') => {
                     *top = top
                         .saturating_add(1)
@@ -216,46 +273,64 @@ impl App {
             }
             return Ok(true);
         }
-        let last = self.items.len().saturating_sub(1);
         let old = self.index;
-        let id = self.items.get(self.index).map(|i| i.id);
-        match key.code {
+        let last = self.items.len().saturating_sub(1);
+        let id = self.items.get(old).map(|i| i.id);
+        match code {
             K::Char('q') => return Ok(false),
             K::Char('?') => self.help = true,
             K::Char('t') => self.tag_scroll = Some(0),
             K::Char('r') => self.start_scan(),
+            K::Char('v') => {
+                self.view = if self.view == View::Gallery {
+                    View::List
+                } else {
+                    View::Gallery
+                }
+            }
+            K::Char('p') => self.side = !self.side,
+            K::Char('B') => {
+                self.prompt = Some(Prompt {
+                    kind: PromptKind::BulkFile,
+                    edit: Editor::default(),
+                })
+            }
             K::Char('/') => {
                 self.prompt = Some(Prompt {
                     kind: PromptKind::Search,
-                    text: self.query.clone(),
+                    edit: self.query.clone().into(),
                 })
             }
-            K::Char('a' | '+') if id.is_some() => {
-                self.prompt = Some(Prompt {
-                    kind: PromptKind::Add(id.unwrap()),
-                    text: String::new(),
+            K::Char('a' | '+') => {
+                self.prompt = id.map(|i| Prompt {
+                    kind: PromptKind::Add(i),
+                    edit: Editor::default(),
                 })
             }
-            K::Char('d' | '-') if id.is_some() => {
-                self.prompt = Some(Prompt {
-                    kind: PromptKind::Remove(id.unwrap()),
-                    text: String::new(),
+            K::Char('d' | '-') => {
+                self.prompt = id.map(|i| Prompt {
+                    kind: PromptKind::Remove(i),
+                    edit: Editor::default(),
                 })
             }
             K::Esc if !self.query.is_empty() => {
                 self.query.clear();
                 self.refresh()?;
             }
-            K::Down | K::Char('j') => self.index = (self.index + 1).min(last),
-            K::Up | K::Char('k') => self.index = self.index.saturating_sub(1),
+            K::Left | K::Char('h') => self.index = old.saturating_sub(1),
+            K::Right | K::Char('l') => self.index = (old + 1).min(last),
+            K::Down | K::Char('j') if old / cols < last / cols => {
+                self.index = (old + cols).min(last)
+            }
+            K::Up | K::Char('k') if old >= cols => self.index = old - cols,
             K::Home | K::Char('g') => self.index = 0,
             K::End | K::Char('G') => self.index = last,
-            K::PageDown => self.index = (self.index + page).min(last),
-            K::PageUp => self.index = self.index.saturating_sub(page),
+            K::PageDown => self.index = (old + page).min(last),
+            K::PageUp => self.index = old.saturating_sub(page),
             _ => {}
         }
         if self.index != old {
-            self.load_tags()?
+            self.load_tags()?;
         }
         Ok(true)
     }
@@ -270,29 +345,112 @@ fn panel(title: &str) -> Block<'_> {
 
 struct Panes {
     header: Rect,
-    list: Rect,
+    body: Rect,
+    library: Rect,
     preview: Rect,
     details: Rect,
     status: Rect,
     input: Rect,
+    cols: usize,
+    rows: usize,
+    start: usize,
 }
-fn panes(area: Rect) -> Panes {
-    let [header, body, status, input] =
-        Layout::vertical([C::Length(1), C::Min(1), C::Length(1), C::Length(1)]).areas(area);
-    let [list, right] = Layout::horizontal([C::Percentage(32), C::Fill(1)]).areas(body);
-    let [preview, details] = Layout::vertical([C::Fill(1), C::Length(5)]).areas(right);
-    Panes {
-        header,
-        list,
-        preview,
-        details,
-        status,
-        input,
+impl Panes {
+    fn new(area: Rect, app: &App) -> Self {
+        let [header, body, details, status, input] = Layout::vertical([
+            C::Length(1),
+            C::Fill(1),
+            C::Length(2),
+            C::Length(1),
+            C::Length(1),
+        ])
+        .areas(area);
+        let [library, preview] = if app.side {
+            Layout::horizontal([
+                C::Percentage(if app.view == View::Gallery { 60 } else { 32 }),
+                C::Fill(1),
+            ])
+            .areas(body)
+        } else {
+            [body, Rect::default()]
+        };
+        let inner = panel("").inner(library);
+        let (cols, rows) = if app.view == View::Gallery {
+            (
+                (inner.width / 18).max(1) as usize,
+                (inner.height / 7).max(1) as usize,
+            )
+        } else {
+            (1, inner.height.max(1) as usize)
+        };
+        let start = (app.index / (cols * rows)) * cols * rows;
+        Self {
+            header,
+            body,
+            library,
+            preview,
+            details,
+            status,
+            input,
+            cols,
+            rows,
+            start,
+        }
+    }
+    fn tile(&self, n: usize) -> (Rect, Rect) {
+        let inner = panel("").inner(self.library);
+        let x = |col: usize| inner.x + (col * inner.width as usize / self.cols) as u16;
+        let y = |row: usize| inner.y + (row * inner.height as usize / self.rows) as u16;
+        let (col, row) = (n % self.cols, n / self.cols);
+        let tile = Rect::new(x(col), y(row), x(col + 1) - x(col), y(row + 1) - y(row));
+        let inner = panel("").inner(tile);
+        (tile, inner)
+    }
+    fn placements(&self, app: &App) -> Vec<Placement> {
+        let mut places = vec![];
+        if app.help || app.tag_scroll.is_some() {
+            return places;
+        }
+        let preview = panel("").inner(self.preview);
+        if let Some(item) = app.items.get(app.index)
+            && !preview.is_empty()
+        {
+            places.push(Placement {
+                asset: asset(item, false),
+                rect: preview,
+            });
+        }
+        if app.view == View::Gallery {
+            for (i, item) in app
+                .items
+                .iter()
+                .skip(self.start)
+                .take(self.cols * self.rows)
+                .enumerate()
+            {
+                let (_, rect) = self.tile(i);
+                if !rect.is_empty() {
+                    places.push(Placement {
+                        asset: asset(item, true),
+                        rect,
+                    });
+                }
+            }
+        }
+        places
+    }
+}
+fn asset(item: &Item, thumbnail: bool) -> Asset {
+    Asset {
+        image: item.id,
+        path: item.path.clone(),
+        thumbnail,
     }
 }
 
-fn draw(f: &mut Frame, app: &App, preview_message: &str) {
-    let p = panes(f.area());
+const HELP: &str = "Arrows / hjkl   Move through images\nC-n / C-p       Next / previous row\nC-f / C-b       Next / previous image\nC-v / M-v       Page forward / back\nM-< / M->       First / last image\nv               Gallery / filename list\np               Toggle full image panel\n/ or C-s        Search by tag\na / d           Add / remove tags\nB               Bulk tag by filename and directory regex\nt               Read all tags\nr               Rescan directories\nq or C-c        Quit\n\nPrompts: C-a/e start/end, C-b/f move, M-b/f word, C-k kill to end, C-u clear, Tab complete, C-g cancel. M means Alt.\n\nAny key returns to the gallery.";
+
+fn draw(f: &mut Frame, app: &App, p: &Panes, pictures: &Pictures) {
     let filter = if app.query.is_empty() {
         "all images"
     } else {
@@ -305,100 +463,149 @@ fn draw(f: &mut Frame, app: &App, preview_message: &str) {
         ])),
         p.header,
     );
-    let rows = p.list.height.saturating_sub(2) as usize;
-    let start = app
-        .index
-        .saturating_sub(rows / 2)
-        .min(app.items.len().saturating_sub(rows));
-    let items = app
-        .items
-        .iter()
-        .skip(start)
-        .take(rows)
-        .enumerate()
-        .map(|(n, i)| {
-            let selected = start + n == app.index;
-            let label = format!("{} {}", if selected { "▸" } else { " " }, safe(&i.name()));
-            let item = ListItem::new(label);
-            if selected {
-                item.style(Style::default().fg(Color::Black).bg(MINT))
-            } else {
-                item
-            }
-        });
-    f.render_widget(List::new(items).block(panel(" Library ")), p.list);
     if app.help {
-        f.render_widget(Paragraph::new("↑/↓ or j/k   Move\nPgUp/PgDn    Move one page\ng / G        First / last\n/            Search tags\nEsc          Clear search\na / d        Add / remove tags\nt            Read all tags\nTab          Complete a tag in a prompt\nCtrl-U       Clear prompt\nr            Scan now\nq            Quit\n\nSearch: sky -night artist:aya\nFind untagged: is:untagged\n\nAny key returns to the gallery.")
-            .block(panel(" Controls ")).wrap(Wrap{trim:false}),p.preview);
+        f.render_widget(
+            Paragraph::new(HELP)
+                .block(panel(" Controls "))
+                .wrap(Wrap { trim: false }),
+            p.body,
+        );
     } else if let Some(top) = app.tag_scroll {
         f.render_widget(
             Paragraph::new(app.tags.join("\n"))
                 .scroll((top, 0))
                 .block(panel(" Tags · ↑/↓ scroll · Esc back ")),
-            p.preview,
+            p.body,
         );
     } else {
-        let text = if app.items.is_empty() {
-            if app.scan.is_some() {
+        let title = if app.view == View::Gallery {
+            " Gallery "
+        } else {
+            " Library "
+        };
+        f.render_widget(panel(title), p.library);
+        let visible = app
+            .items
+            .iter()
+            .skip(p.start)
+            .take(p.cols * p.rows)
+            .enumerate();
+        if app.items.is_empty() {
+            let msg = if app.scan.is_some() {
                 "Scanning…"
             } else if app.query.is_empty() {
-                "No images. Check the directories in your config, then press r."
+                "No images. Check your configured directories."
             } else {
-                "No matches. Press Esc to clear the search."
+                "No matches. Esc clears search."
+            };
+            f.render_widget(
+                Paragraph::new(msg).wrap(Wrap { trim: true }),
+                panel("").inner(p.library),
+            );
+        } else if app.view == View::Gallery {
+            for (n, item) in visible {
+                let (tile, inner) = p.tile(n);
+                let selected = n + p.start == app.index;
+                let label = if selected {
+                    format!("▸ {}", safe(&item.name()))
+                } else {
+                    safe(&item.name())
+                };
+                let style = if selected {
+                    accent(MINT)
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                };
+                f.render_widget(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(style)
+                        .title_bottom(label),
+                    tile,
+                );
+                f.render_widget(
+                    Paragraph::new(safe(pictures.message(&asset(item, true))))
+                        .wrap(Wrap { trim: true }),
+                    inner,
+                );
             }
         } else {
-            preview_message
-        };
+            let items = visible.map(|(n, item)| {
+                let entry = ListItem::new(safe(&item.name()));
+                if n + p.start == app.index {
+                    entry.style(Style::default().fg(Color::Black).bg(MINT))
+                } else {
+                    entry
+                }
+            });
+            f.render_widget(List::new(items), panel("").inner(p.library));
+        }
+        if app.side {
+            let msg = app
+                .items
+                .get(app.index)
+                .map(|i| pictures.message(&asset(i, false)))
+                .unwrap_or("");
+            f.render_widget(
+                Paragraph::new(safe(msg))
+                    .block(panel(" Full image "))
+                    .wrap(Wrap { trim: true }),
+                p.preview,
+            );
+        }
+    }
+    if let Some(item) = app.items.get(app.index) {
         f.render_widget(
-            Paragraph::new(safe(text))
-                .block(panel(" Preview "))
-                .wrap(Wrap { trim: false }),
-            p.preview,
+            Paragraph::new(vec![
+                Line::from(safe(&item.path.to_string_lossy())),
+                Line::styled(
+                    if app.tags.is_empty() {
+                        "No tags".into()
+                    } else {
+                        app.tags.join("  ")
+                    },
+                    Style::default().fg(MINT),
+                ),
+            ]),
+            p.details,
         );
     }
-    let path = app
-        .items
-        .get(app.index)
-        .map(|i| safe(&i.path.to_string_lossy()))
-        .unwrap_or_default();
-    let tags = if app.tags.is_empty() {
-        "No tags".into()
-    } else {
-        app.tags.join("  ")
+    let warning = app
+        .watch_error
+        .as_ref()
+        .or_else(|| app.watcher.as_ref().and_then(|w| w.warning.as_ref()));
+    let status = match warning {
+        Some(e) => format!("{} · {e}", app.status),
+        None => app.status.clone(),
     };
     f.render_widget(
-        Paragraph::new(vec![
-            Line::from(path),
-            Line::styled(tags, Style::default().fg(MINT)),
-        ])
-        .block(panel(" Details "))
-        .wrap(Wrap { trim: false }),
-        p.details,
-    );
-    f.render_widget(
-        Paragraph::new(safe(&app.status)).style(Style::default().fg(BLUE)),
+        Paragraph::new(safe(&status)).style(Style::default().fg(BLUE)),
         p.status,
     );
     if let Some(prompt) = &app.prompt {
-        let label = match prompt.kind {
-            PromptKind::Search => "Search",
-            PromptKind::Add(_) => "Add tags",
-            PromptKind::Remove(_) => "Remove tags",
+        let label = match &prompt.kind {
+            PromptKind::Search => "Search".into(),
+            PromptKind::Add(_) => "Add tags".into(),
+            PromptKind::Remove(_) => "Remove tags".into(),
+            PromptKind::BulkFile => "Filename regex (optional)".into(),
+            PromptKind::BulkDirectory(_) => "Directory regex (optional)".into(),
+            PromptKind::BulkTags(ids) => format!("Add tags to {} images", ids.len()),
         };
-        let mut input = ratatui::text::Line::from(vec![
+        let (before, after) = prompt.edit.text.split_at(prompt.edit.cursor);
+        let mut line = Line::from(vec![
             Span::styled(format!("{label} › "), accent(MINT)),
-            Span::raw(prompt.text.as_str()),
+            Span::raw(before),
             Span::styled("▏", accent(MINT)),
         ]);
-        let offset = input
+        let offset = line
             .width()
             .saturating_sub(p.input.width as usize)
             .min(u16::MAX as usize) as u16;
-        input = input.left_aligned();
-        f.render_widget(Paragraph::new(input).scroll((0, offset)), p.input);
+        line.push_span(Span::raw(after));
+        f.render_widget(Paragraph::new(line).scroll((0, offset)), p.input);
     } else {
         f.render_widget(
-            Paragraph::new("↑↓ browse  / search  a add  d remove  t tags  r scan  ? help  q quit"),
+            Paragraph::new("v view  p panel  / search  a/d tags  B bulk tag  ? help  q quit"),
             p.input,
         );
     }
@@ -407,20 +614,27 @@ fn draw(f: &mut Frame, app: &App, preview_message: &str) {
 struct Screen;
 impl Drop for Screen {
     fn drop(&mut self) {
-        let mut out = io::stdout();
-        let _ = preview::clear(&mut out);
-        let _ = execute!(out, Show, LeaveAlternateScreen);
+        let _ = execute!(io::stdout(), Show, LeaveAlternateScreen);
         let _ = terminal::disable_raw_mode();
     }
 }
-
 pub fn run(db: Connection, cfg: Config) -> Result<()> {
     ensure!(
         io::stdin().is_terminal() && io::stdout().is_terminal(),
         "open the gallery in a kitty-compatible terminal, or use the scan command"
     );
+    let (watcher, watch_error) = if cfg.watching() {
+        match Watcher::new(&cfg) {
+            Ok(w) => (Some(w), None),
+            Err(e) => (None, Some(format!("inotify: {e:#} · r rescans"))),
+        }
+    } else {
+        (None, None)
+    };
     let mut app = App {
         db,
+        view: cfg.view,
+        side: cfg.preview_panel,
         cfg,
         items: vec![],
         index: 0,
@@ -431,7 +645,9 @@ pub fn run(db: Connection, cfg: Config) -> Result<()> {
         tag_scroll: None,
         status: String::new(),
         scan: None,
-        last_scan: Instant::now(),
+        watcher,
+        watch_error,
+        scan_due: None,
     };
     app.refresh()?;
     app.start_scan();
@@ -441,82 +657,38 @@ pub fn run(db: Connection, cfg: Config) -> Result<()> {
     execute!(out, EnterAlternateScreen)?;
     let mut term = Terminal::new(CrosstermBackend::new(out))?;
     term.clear()?;
-    let (jobs, replies) = preview::worker(app.cfg.preview_max_pixels);
-    let mut version = 0;
-    let mut target: Option<(i64, PathBuf)> = None;
-    let mut ready = None;
-    let mut message = String::new();
-    let mut drawn = None;
+    let mut pictures = Pictures::new(app.cfg.preview_max_pixels);
     let mut dirty = true;
+    let mut last_size = term.size()?;
     loop {
         dirty |= app.tick()?;
-        let selected = app.items.get(app.index).map(|i| (i.id, i.path.clone()));
-        if selected != target {
-            target = selected;
-            version += 1;
-            ready = None;
-            message = "Loading…".into();
-            if let Some((_, path)) = &target {
-                jobs.send((version, path.clone()))?;
-            }
-            dirty = true;
-        }
-        for (serial, result) in replies.try_iter() {
-            if serial != version {
-                continue;
-            }
-            match result {
-                Ok(img) => {
-                    ready = Some(img);
-                    message.clear();
-                }
-                Err(e) => message = format!("Preview unavailable · {e:#}"),
-            }
+        dirty |= pictures.collect();
+        let size = term.size()?;
+        if size != last_size {
+            pictures.clear(term.backend_mut())?;
+            last_size = size;
             dirty = true;
         }
         if dirty {
-            let size = term.size()?;
-            let area = Rect::new(0, 0, size.width, size.height);
-            let box_area = panes(area).preview;
-            let inner = panel("").inner(box_area);
-            let place = ready
-                .as_ref()
-                .filter(|_| !app.help && app.tag_scroll.is_none() && !inner.is_empty())
-                .map(|_| (version, inner));
-            if place != drawn && drawn.is_some() {
-                preview::clear(term.backend_mut())?;
-            }
-            term.draw(|f| draw(f, &app, &message))?;
-            if place != drawn
-                && let (Some((_, rect)), Some(img)) = (place, &ready)
-            {
-                let cell = terminal::window_size()
-                    .ok()
-                    .filter(|w| w.width > 0 && w.height > 0 && w.columns > 0 && w.rows > 0)
-                    .map(|w| {
-                        (
-                            w.width as f64 / w.columns as f64,
-                            w.height as f64 / w.rows as f64,
-                        )
-                    })
-                    .unwrap_or((8., 16.));
-                img.show(term.backend_mut(), rect, cell)?;
-            }
-            drawn = place;
+            let panes = Panes::new(Rect::new(0, 0, size.width, size.height), &app);
+            let places = panes.placements(&app);
+            pictures.prepare(&places, term.backend_mut())?;
+            term.draw(|f| draw(f, &app, &panes, &pictures))?;
+            pictures.paint(&places, term.backend_mut())?;
             dirty = false;
         }
         if event::poll(Duration::from_millis(80))? {
             match event::read()? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     let size = term.size()?;
-                    if !app.key(key, size.height.saturating_sub(5).max(1) as usize)? {
+                    let p = Panes::new(Rect::new(0, 0, size.width, size.height), &app);
+                    if !app.key(key, p.cols, p.cols * p.rows)? {
                         break;
                     }
                     dirty = true;
                 }
                 Event::Resize(_, _) => {
-                    preview::clear(term.backend_mut())?;
-                    drawn = None;
+                    pictures.clear(term.backend_mut())?;
                     dirty = true;
                 }
                 _ => {}

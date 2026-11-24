@@ -9,9 +9,6 @@ use ratatui::layout::Rect;
 use std::{
     io::{Cursor, Write},
     path::Path,
-    path::PathBuf,
-    sync::mpsc::{self, Receiver, Sender},
-    thread,
 };
 
 pub struct Preview {
@@ -20,7 +17,7 @@ pub struct Preview {
     png: Vec<u8>,
 }
 impl Preview {
-    fn decode(path: &Path, cap: u32) -> Result<Self> {
+    pub fn decode(path: &Path, cap: u32) -> Result<Self> {
         let mut decoder = ImageReader::open(path)?
             .with_guessed_format()?
             .into_decoder()?;
@@ -43,7 +40,7 @@ impl Preview {
         })
     }
 
-    pub fn show(&self, out: &mut impl Write, area: Rect, cell: (f64, f64)) -> Result<()> {
+    pub fn show(&self, out: &mut impl Write, area: Rect, cell: (f64, f64), id: u32) -> Result<()> {
         let aspect = self.width as f64 * cell.1 / (self.height as f64 * cell.0);
         let (cols, rows, axis) = if area.width as f64 / area.height as f64 <= aspect {
             (
@@ -71,7 +68,7 @@ impl Preview {
         while let Some(data) = chunks.next() {
             write!(out, "\x1b_G")?;
             if first {
-                write!(out, "a=T,f=100,t=d,i={},C=1,{axis},", std::process::id())?;
+                write!(out, "a=T,f=100,t=d,i={id},C=1,{axis},")?;
                 first = false;
             }
             write!(
@@ -87,25 +84,9 @@ impl Preview {
     }
 }
 
-pub fn clear(out: &mut impl Write) -> std::io::Result<()> {
-    write!(out, "\x1b_Ga=d,d=I,i={},q=2;\x1b\\", std::process::id())?;
+pub fn clear(out: &mut impl Write, id: u32) -> std::io::Result<()> {
+    write!(out, "\x1b_Ga=d,d=I,i={id},q=2;\x1b\\")?;
     out.flush()
-}
-
-type Request = (u64, PathBuf);
-type Reply = (u64, Result<Preview>);
-pub fn worker(cap: u32) -> (Sender<Request>, Receiver<Reply>) {
-    let (requests, jobs) = mpsc::channel::<Request>();
-    let (done, replies) = mpsc::channel();
-    thread::spawn(move || {
-        while let Ok(job) = jobs.recv() {
-            let (version, path) = jobs.try_iter().last().unwrap_or(job);
-            if done.send((version, Preview::decode(&path, cap))).is_err() {
-                break;
-            }
-        }
-    });
-    (requests, replies)
 }
 
 #[cfg(test)]
@@ -120,7 +101,7 @@ mod tests {
             png: (0..10_000).map(|i| i as u8).collect(),
         };
         let mut output = Vec::new();
-        frame.show(&mut output, Rect::new(5, 3, 20, 20), (8., 16.))?;
+        frame.show(&mut output, Rect::new(5, 3, 20, 20), (8., 16.), 17)?;
         let output = String::from_utf8(output)?;
         let packets: Vec<_> = output
             .split("\x1b_G")

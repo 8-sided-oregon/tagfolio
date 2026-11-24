@@ -139,12 +139,7 @@ pub fn scan(db: &mut Connection, cfg: &Config) -> Result<Report> {
                 }
             };
             let path = entry.path();
-            if !entry.file_type().is_file()
-                || !path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|ext| cfg.extensions.iter().any(|x| x.eq_ignore_ascii_case(ext)))
-            {
+            if !entry.file_type().is_file() || !cfg.accepts_extension(path) {
                 continue;
             }
             let key = path.as_os_str().as_bytes().to_vec();
@@ -222,6 +217,10 @@ pub fn tag_name(raw: &str) -> Result<String> {
 }
 
 pub fn edit_tags(db: &mut Connection, image: i64, input: &str, add: bool) -> Result<()> {
+    edit_many(db, &[image], input, add)
+}
+
+pub fn edit_many(db: &mut Connection, images: &[i64], input: &str, add: bool) -> Result<()> {
     let tags = input
         .split_whitespace()
         .map(tag_name)
@@ -231,19 +230,45 @@ pub fn edit_tags(db: &mut Connection, image: i64, input: &str, add: bool) -> Res
     for tag in tags {
         if add {
             tx.execute("INSERT OR IGNORE INTO tags(name) VALUES (?)", [&tag])?;
-            tx.execute(
-                "INSERT OR IGNORE INTO image_tags(image,tag) VALUES (?,?)",
-                params![image, tag],
-            )?;
+        }
+        let sql = if add {
+            "INSERT OR IGNORE INTO image_tags(image,tag) VALUES (?,?)"
         } else {
-            tx.execute(
-                "DELETE FROM image_tags WHERE image=? AND tag=?",
-                params![image, tag],
-            )?;
+            "DELETE FROM image_tags WHERE image=? AND tag=?"
+        };
+        let mut stmt = tx.prepare_cached(sql)?;
+        for image in images {
+            stmt.execute(params![image, tag])?;
         }
     }
     tx.commit()?;
     Ok(())
+}
+
+/// Both expressions must match the same active path. Identical copies share an image ID.
+pub fn regex_images(db: &Connection, filename: &str, directory: &str) -> Result<Vec<i64>> {
+    ensure!(
+        !filename.is_empty() || !directory.is_empty(),
+        "enter a filename or directory regex"
+    );
+    let filename = regex::Regex::new(filename).context("invalid filename regex")?;
+    let directory = regex::Regex::new(directory).context("invalid directory regex")?;
+    let mut found = HashSet::new();
+    let mut statement = db.prepare("SELECT image,path FROM files WHERE active=1")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let path = PathBuf::from(std::ffi::OsString::from_vec(row.get(1)?));
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let parent = path
+            .parent()
+            .and_then(Path::file_name)
+            .unwrap_or_default()
+            .to_string_lossy();
+        if filename.is_match(&name) && directory.is_match(&parent) {
+            found.insert(row.get(0)?);
+        }
+    }
+    Ok(found.into_iter().collect())
 }
 
 pub fn tags(db: &Connection, image: i64) -> Result<Vec<String>> {
@@ -368,6 +393,42 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn regex_bulk_tagging_matches_aliases_and_deduplicates_content() -> Result<()> {
+        let tmp = tempdir()?;
+        let db = &mut open(&tmp.path().join("catalog"))?;
+        for (id, path, active) in [
+            (1, "/one/draft.png", 1),
+            (1, "/prints/sky-1.PNG", 1),
+            (1, "/prints/sky-1b.PNG", 1),
+            (2, "/prints/sky-2.png", 1),
+            (3, "/other/sky-3.png", 1),
+            (4, "/prints/gone.png", 0),
+        ] {
+            db.execute("INSERT OR IGNORE INTO images(id,hash) VALUES (?1,?1)", [id])?;
+            db.execute(
+                "INSERT INTO files VALUES (?,?,1,'',?)",
+                params![path.as_bytes(), id, active],
+            )?;
+        }
+        let mut ids = regex_images(db, r"(?i)^sky-.*\.png$", "^prints$")?;
+        ids.sort();
+        assert_eq!(ids, [1, 2]);
+        assert_eq!(regex_images(db, "", "^prints$")?.len(), 2);
+        assert_eq!(regex_images(db, "^sky", "")?.len(), 3);
+        assert!(regex_images(db, "draft", "prints")?.is_empty());
+        assert!(regex_images(db, "", "").is_err());
+        assert!(regex_images(db, "[", "").is_err());
+        assert!(edit_many(db, &ids, "sky invalid:tag", true).is_err());
+        assert!(tags(db, 1)?.is_empty());
+        for _ in 0..2 {
+            edit_many(db, &ids, "sky artist:aya", true)?;
+        }
+        assert_eq!(tags(db, 1)?, ["artist:aya", "sky"]);
+        assert_eq!(tags(db, 2)?, ["artist:aya", "sky"]);
+        assert!(tags(db, 3)?.is_empty());
+        Ok(())
+    }
     #[test]
     fn configured_roots_extensions_and_visibility_control_membership() -> Result<()> {
         let tmp = tempdir()?;

@@ -1,6 +1,6 @@
 # Tagfolio
 
-Tagfolio is a keyboard-driven image gallery for Unix terminals that support the kitty graphics protocol. Browse a directory library, preview the selected image, and search by tags. SQLite stores all tags and file associations. Tagging leaves the original image bytes, embedded metadata, and modification time intact.
+Tagfolio is a keyboard-driven image gallery for Unix terminals that support the kitty graphics protocol. Browse thumbnails, inspect the selected image in a side panel, and search by tags. SQLite stores all tags and file associations. Tagging leaves the original image bytes, embedded metadata, and modification time intact.
 
 ## Run
 
@@ -27,30 +27,43 @@ Press **/** to search. All positive terms must match. Prefix a term with `-` to 
 | `is:untagged` | Images waiting for their first tag |
 | `-is:untagged` | Images with at least one tag |
 
-| Key | Action |
+## Gallery and keyboard controls
+
+The gallery opens with thumbnails and a fitted preview of the selected image. Press **p** to hide or show the full image panel and **v** to switch between thumbnails and the filename list. Both views share the current selection and tag filter. Set `view = "list"` or `preview_panel = false` in the configuration to change the startup layout.
+
+Emacs bindings work alongside the arrow keys and existing shortcuts. **C** means Ctrl and **M** means Alt.
+
+| Action | Keys |
 | --- | --- |
-| ↑ / ↓ or j / k | Previous / next image |
-| Page Up / Page Down | Move one page |
-| g / G or Home / End | First / last image |
-| a / d | Add / remove tags on the selected image |
-| t | Show all tags. Scroll with ↑ / ↓ and close with Esc |
-| / | Edit the search |
-| Tab | Complete the current tag in a prompt |
-| Enter / Esc | Submit / cancel a prompt |
-| Ctrl-U | Clear the prompt |
-| Esc while browsing | Clear the active search |
-| r | Scan configured directories now |
-| ? / q | Show controls / quit |
+| Move across images | ← / →, h / l, C-b / C-f |
+| Move between rows | ↑ / ↓, k / j, C-p / C-n |
+| Page up / down | Page Up / Page Down, M-v / C-v |
+| First / last image | Home / End, g / G, M-< / M-> |
+| Search or clear search | / or C-s to search, Esc or C-g to clear |
+| Add / remove tags | a / d |
+| Read all tags | t, then ↑ / ↓ to scroll |
+| Bulk tag the library | B |
+| Submit / cancel a prompt | Enter / Esc or C-g |
+| Complete a tag | Tab |
+| Move within a prompt | C-a / C-e for start / end, C-b / C-f for characters, M-b / M-f for words |
+| Delete in a prompt | C-d forward, Backspace backward, C-k to end, C-u to clear |
+| Rescan, help, quit | r, ?, q or C-c |
+
+## Bulk tagging
+
+Press **B** and enter two regular expressions, pressing **Enter** after each. The first matches the filename including its extension. The second matches the name of its immediate parent directory. Leave either field empty to use just the other expression. Matching is case-sensitive by default. Use `(?i)` for a case-insensitive pattern.
+
+For example, enter `(?i)^scan_.*\.png$` and then `^Tokyo$` to select PNG scans in folders named Tokyo. The final prompt gives the number of distinct matching images. Type `tokyo scan` and press **Enter** to add both tags in one SQLite transaction, or press **C-g** to cancel. The match covers all indexed paths in the library, including duplicate copies, regardless of the current tag search. Each distinct image is tagged once.
 
 ## Directory indexing
 
-The gallery scans at startup and every 15 seconds while open. It supports JPEG, PNG, WebP, GIF, and BMP, and displays the first frame of animated files. Scans and preview decoding run in the background. New images appear automatically. Identical files share one gallery entry and tag set. Content hashes let tags follow renames and moves. Removing all copies hides the entry, and scanning the same bytes again restores its tags. A changed file gets the tags associated with its new content.
+The gallery scans once at startup. On Linux, inotify reports image additions, moves, removals, completed writes, and changes to watched directories. Nearby events share a rescan, and arrivals during a scan queue another pass. An idle library does no periodic rescanning. On other Unix systems, use **r** to refresh after startup. It supports JPEG, PNG, WebP, GIF, and BMP, and displays the first frame of animated files. Scans and preview decoding run in the background. New images appear automatically. Identical files share one gallery entry and tag set. Content hashes let tags follow renames and moves. Removing all copies hides the entry, and scanning the same bytes again restores its tags. A changed file gets the tags associated with its new content.
 
 The scanner skips nested symbolic links. It continues past unreadable directories, files with unrecognized headers, and files changing during a scan. The status line shows the warning count and the first issue. If an image has a recognizable header but cannot be decoded, the preview displays an error and browsing remains available.
 
 ## Configuration and storage
 
-See [config.example.toml](config.example.toml) for the complete settings. Paths support `~/` and paths relative to the configuration file. Configure `directories`, `recursive`, `include_hidden`, `extensions`, `scan_interval_seconds`, `sort`, `preview_max_pixels`, and the optional `database` path. Setting the interval to zero keeps startup and manual scans. The sort options are `name` and `newest_added` (most recently indexed content first).
+See [config.example.toml](config.example.toml) for the complete settings. Paths support `~/` and paths relative to the configuration file. Configure `directories`, `recursive`, `include_hidden`, `extensions`, `watch`, `view`, `preview_panel`, `sort`, `preview_max_pixels`, and the optional `database` path. Set `watch = false` for startup and manual scans only. Older `scan_interval_seconds` settings still load. A positive value enables event watching on Linux and zero disables it. An explicit `watch` setting takes precedence. The sort options are `name` and `newest_added` (most recently indexed content first).
 
 The default database is `~/.local/share/tagfolio/library.sqlite3`. The config and data locations honor `XDG_CONFIG_HOME` and `XDG_DATA_HOME`. Use a separate database for each independently configured library. To index once from a script or use a different config:
 

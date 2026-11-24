@@ -1,7 +1,10 @@
 mod config;
+mod editor;
 mod library;
+mod pictures;
 mod preview;
 mod ui;
+mod watcher;
 
 use anyhow::{Context, Result, bail};
 use config::Config;
