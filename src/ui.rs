@@ -2,7 +2,7 @@ use crate::{
     clipboard::{Clipboard, CopyKind},
     config::{Config, View},
     editor::Editor,
-    library::{self, Item, Report},
+    library::{self, Filter, Item, Report},
     pictures::{Asset, Pictures, Placement},
     viewer::{self, Viewers},
     watcher::Watcher,
@@ -44,6 +44,7 @@ fn safe(s: &str) -> String {
 
 enum PromptKind {
     Search,
+    PathSearch,
     Open(PathBuf),
     Rename(Item),
     Add(i64),
@@ -108,7 +109,7 @@ struct App {
     items: Vec<Item>,
     index: usize,
     tags: Vec<String>,
-    query: String,
+    filter: Filter,
     prompt: Option<Prompt>,
     help: bool,
     tag_scroll: Option<u16>,
@@ -124,7 +125,7 @@ struct App {
 impl App {
     fn refresh(&mut self) -> Result<()> {
         let old = self.items.get(self.index).map(|i| i.id);
-        self.items = library::search(&self.db, &self.query, self.cfg.sort)?;
+        self.items = self.filter.items(&self.db, self.cfg.sort)?;
         self.index = self
             .items
             .iter()
@@ -227,10 +228,22 @@ impl App {
                 }
                 self.status = "Filename unchanged".into();
             }
-            PromptKind::Search => {
-                let items = library::search(&self.db, &prompt.edit.text, self.cfg.sort)?;
-                self.query = prompt.edit.text.trim().into();
-                self.items = items;
+            PromptKind::Search | PromptKind::PathSearch => {
+                let text = &prompt.edit.text;
+                let filter = if matches!(prompt.kind, PromptKind::PathSearch) && !text.is_empty() {
+                    let pattern = regex::bytes::Regex::new(text).map_err(|err| {
+                        let error = err.to_string();
+                        anyhow::anyhow!(
+                            "Invalid regex · {}",
+                            error.lines().last().unwrap_or(&error)
+                        )
+                    })?;
+                    Filter::Path(pattern)
+                } else {
+                    Filter::Tags(text.trim().into())
+                };
+                self.items = filter.items(&self.db, self.cfg.sort)?;
+                self.filter = filter;
                 self.index = 0;
                 self.load_tags()?;
                 self.status = format!("{} matching images", self.items.len());
@@ -339,6 +352,7 @@ impl App {
             (true, _, K::Char('s')) => K::Char('/'),
             (true, _, K::Char('g')) => K::Esc,
             (true, _, _) | (_, true, _) => return Ok(true),
+            (_, _, K::Char('/')) if key.modifiers.contains(KeyModifiers::SHIFT) => K::Char('?'),
             (_, _, code) => code,
         };
         if self.help {
@@ -366,7 +380,7 @@ impl App {
         let id = self.items.get(old).map(|i| i.id);
         match code {
             K::Char('q') => return Ok(false),
-            K::Char('?') => self.help = true,
+            K::F(1) => self.help = true,
             K::Char('t') => self.tag_scroll = Some(0),
             K::Char('R') => self.start_scan(),
             K::Char('r') if key.modifiers.contains(KeyModifiers::SHIFT) => self.start_scan(),
@@ -434,10 +448,27 @@ impl App {
                     edit: Editor::default(),
                 })
             }
-            K::Char('/') => {
+            K::Char('/' | '?') => {
+                let (kind, text) = if code == K::Char('?') {
+                    (
+                        PromptKind::PathSearch,
+                        match &self.filter {
+                            Filter::Path(pattern) => pattern.as_str(),
+                            _ => "",
+                        },
+                    )
+                } else {
+                    (
+                        PromptKind::Search,
+                        match &self.filter {
+                            Filter::Tags(tags) => tags.as_str(),
+                            _ => "",
+                        },
+                    )
+                };
                 self.prompt = Some(Prompt {
-                    kind: PromptKind::Search,
-                    edit: self.query.clone().into(),
+                    kind,
+                    edit: text.to_owned().into(),
                 })
             }
             K::Char('+') if self.view == View::Gallery => {
@@ -458,8 +489,8 @@ impl App {
                     edit: Editor::default(),
                 })
             }
-            K::Esc if !self.query.is_empty() => {
-                self.query.clear();
+            K::Esc if !self.filter.is_empty() => {
+                self.filter = Filter::Tags(String::new());
                 self.refresh()?;
             }
             K::Left | K::Char('h') => self.index = old.saturating_sub(1),
@@ -613,18 +644,18 @@ fn asset(item: &Item, thumbnail: bool) -> Asset {
     }
 }
 
-const HELP: &str = "h j k l         Move through images\n+ / -           Larger / smaller thumbnails\n← / →           Widen / narrow preview\n↑ / ↓           Shorten / heighten preview\nArrows          Move when preview is hidden\nC-n / C-p       Next / previous row\nC-f / C-b       Next / previous image\nC-v / M-v       Page forward / back\nM-< / M->       First / last image\nv               Gallery / filename list\np               Toggle full image panel\ny / Y           Copy image / absolute path\n/ or C-s        Search by tag\na / d           Add / remove tags\nB               Bulk tag by filename and directory regex\nt               Read all tags\no / O           Open image / edit viewer command\nr / R           Rename file / rescan directories\nq or C-c        Quit\n\nPrompts: C-a/e start/end, C-b/f move, M-b/f word, C-k kill to end, C-u clear, Tab complete, C-g cancel. M means Alt.\n\nAny key returns to the gallery.";
+const HELP: &str = "h j k l         Move through images\n+ / -           Larger / smaller thumbnails\n← / →           Widen / narrow preview\n↑ / ↓           Shorten / heighten preview\nArrows          Move when preview is hidden\nC-n / C-p       Next / previous row\nC-f / C-b       Next / previous image\nC-v / M-v       Page forward / back\nM-< / M->       First / last image\nv               Gallery / filename list\np               Toggle full image panel\ny / Y           Copy image / absolute path\n/ or C-s        Search by tag\n?               Search filenames and directories by regex\nF1              Show controls\na / d           Add / remove tags\nB               Bulk tag by filename and directory regex\nt               Read all tags\no / O           Open image / edit viewer command\nr / R           Rename file / rescan directories\nq or C-c        Quit\n\nPrompts: C-a/e start/end, C-b/f move, M-b/f word, C-k kill to end, C-u clear, Tab complete, C-g cancel. M means Alt.\n\nAny key returns to the gallery.";
 
 fn draw(f: &mut Frame, app: &App, p: &Panes, pictures: &Pictures) {
-    let filter = if app.query.is_empty() {
-        "all images"
-    } else {
-        &app.query
+    let filter = match &app.filter {
+        Filter::Tags(tags) if tags.is_empty() => "all images".to_string(),
+        Filter::Tags(tags) => safe(tags),
+        Filter::Path(pattern) => format!("path regex · {}", safe(pattern.as_str())),
     };
     f.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(" TAGFOLIO  ", accent(MINT)),
-            Span::raw(format!("{} images  /  {}", app.items.len(), safe(filter))),
+            Span::raw(format!("{} images  /  {filter}", app.items.len())),
         ])),
         p.header,
     );
@@ -658,7 +689,7 @@ fn draw(f: &mut Frame, app: &App, p: &Panes, pictures: &Pictures) {
         if app.items.is_empty() {
             let msg = if app.scan.is_some() {
                 "Scanning…"
-            } else if app.query.is_empty() {
+            } else if app.filter.is_empty() {
                 "No images. Check your configured directories."
             } else {
                 "No matches. Esc clears search."
@@ -752,6 +783,7 @@ fn draw(f: &mut Frame, app: &App, p: &Panes, pictures: &Pictures) {
             PromptKind::Open(_) => "Open command".into(),
             PromptKind::Rename(_) => "Rename file".into(),
             PromptKind::Search => "Search".into(),
+            PromptKind::PathSearch => "Filename or directory regex".into(),
             PromptKind::Add(_) => "Add tags".into(),
             PromptKind::Remove(_) => "Remove tags".into(),
             PromptKind::BulkFile => "Filename regex (optional)".into(),
@@ -779,7 +811,7 @@ fn draw(f: &mut Frame, app: &App, p: &Panes, pictures: &Pictures) {
         let arrows = if app.side { "resize preview" } else { "move" };
         f.render_widget(
             Paragraph::new(format!(
-                "{zoom}arrows {arrows}  p panel  v view  / search  a/d tags  ? help  q quit"
+                "/ tags  ? path regex  F1 help  {zoom}arrows {arrows}  p panel  v view  a/d tags  q quit"
             )),
             p.input,
         );
@@ -817,7 +849,7 @@ pub fn run(db: Connection, cfg: Config) -> Result<()> {
         items: vec![],
         index: 0,
         tags: vec![],
-        query: String::new(),
+        filter: Filter::Tags(String::new()),
         prompt: None,
         help: false,
         tag_scroll: None,

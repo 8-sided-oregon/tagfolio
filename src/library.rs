@@ -425,6 +425,70 @@ pub fn record_rename(db: &mut Connection, cfg: &Config, item: &Item, new: &Path)
     Ok(())
 }
 
+pub enum Filter {
+    Tags(String),
+    Path(regex::bytes::Regex),
+}
+
+impl Filter {
+    pub fn items(&self, db: &Connection, sort: Sort) -> Result<Vec<Item>> {
+        match self {
+            Self::Tags(query) => search(db, query, sort),
+            Self::Path(pattern) => search_paths(db, pattern, sort),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Tags(tags) if tags.is_empty())
+    }
+}
+
+fn read_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {
+    Ok(Item {
+        id: row.get(0)?,
+        path: std::ffi::OsString::from_vec(row.get(1)?).into(),
+        hash: row.get(2)?,
+        stamp: Stamp {
+            size: row.get(3)?,
+            modified: row.get(4)?,
+        },
+    })
+}
+
+fn sort_items(items: &mut [Item], sort: Sort) {
+    if matches!(sort, Sort::Name) {
+        items.sort_by_cached_key(|i| (i.name().to_lowercase(), i.path.clone()));
+    }
+}
+
+fn search_paths(db: &Connection, pattern: &regex::bytes::Regex, sort: Sort) -> Result<Vec<Item>> {
+    let mut stmt = db.prepare(
+        "SELECT i.id, f.path, i.hash, f.size, f.modified FROM images i JOIN files f ON f.image=i.id
+         WHERE f.active=1 ORDER BY i.id DESC, f.path",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut items = Vec::new();
+    let mut last_match = None;
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        if last_match == Some(id) {
+            continue;
+        }
+        let path = Path::new(std::ffi::OsStr::from_bytes(row.get_ref(1)?.as_blob()?));
+        let matches = pattern.is_match(path.as_os_str().as_bytes())
+            || path
+                .parent()
+                .is_some_and(|dir| pattern.is_match(dir.as_os_str().as_bytes()))
+            || path.iter().any(|part| pattern.is_match(part.as_bytes()));
+        if matches {
+            items.push(read_item(row)?);
+            last_match = Some(id);
+        }
+    }
+    sort_items(&mut items, sort);
+    Ok(items)
+}
+
 pub fn search(db: &Connection, query: &str, sort: Sort) -> Result<Vec<Item>> {
     // SQLite takes the bare file columns from the row providing the unique minimum path.
     let mut sql = String::from(
@@ -453,22 +517,9 @@ pub fn search(db: &Connection, query: &str, sort: Sort) -> Result<Vec<Item>> {
     sql.push_str(" GROUP BY i.id ORDER BY i.id DESC");
     let mut items = db
         .prepare(&sql)?
-        .query_map(params_from_iter(args), |r| {
-            let bytes: Vec<u8> = r.get(1)?;
-            Ok(Item {
-                id: r.get(0)?,
-                hash: r.get(2)?,
-                stamp: Stamp {
-                    size: r.get(3)?,
-                    modified: r.get(4)?,
-                },
-                path: std::ffi::OsString::from_vec(bytes).into(),
-            })
-        })?
+        .query_map(params_from_iter(args), read_item)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    if matches!(sort, Sort::Name) {
-        items.sort_by_cached_key(|i| (i.name().to_lowercase(), i.path.clone()));
-    }
+    sort_items(&mut items, sort);
     Ok(items)
 }
 
@@ -477,6 +528,48 @@ mod tests {
     use super::*;
     use image::{Rgb, RgbImage};
     use tempfile::tempdir;
+
+    #[test]
+    fn path_search_shows_matching_active_copies_in_configured_order() -> Result<()> {
+        let tmp = tempdir()?;
+        let db = open(&tmp.path().join("catalog"))?;
+        for id in 1..=3 {
+            db.execute(
+                "INSERT INTO images(id,hash) VALUES (?,?)",
+                params![id, [id as u8; 32]],
+            )?;
+        }
+        for (id, path, active) in [
+            (1, "/elsewhere/draft.png", true),
+            (1, "/trips/Tokyo/night/alpha.png", true),
+            (1, "/trips/Tokyo/night/copy.png", true),
+            (2, "/trips/Tokyo/beta.JPG", true),
+            (3, "/trips/Tokyo/gone.png", false),
+        ] {
+            db.execute(
+                "INSERT INTO files VALUES (?,?,1,'',?)",
+                params![path.as_bytes(), id, active],
+            )?;
+        }
+        let names = |pattern: &str, sort| -> Result<Vec<String>> {
+            Ok(
+                search_paths(&db, &regex::bytes::Regex::new(pattern)?, sort)?
+                    .into_iter()
+                    .map(|item| item.name())
+                    .collect(),
+            )
+        };
+        assert_eq!(names("^Tokyo$", Sort::Name)?, ["alpha.png", "beta.JPG"]);
+        assert_eq!(
+            names("^Tokyo$", Sort::NewestAdded)?,
+            ["beta.JPG", "alpha.png"]
+        );
+        assert_eq!(names(r"(?i)^beta\.jpg$", Sort::Name)?, ["beta.JPG"]);
+        assert_eq!(names(r"Tokyo/night/copy\.png$", Sort::Name)?, ["copy.png"]);
+        assert_eq!(names("^/trips/Tokyo/night$", Sort::Name)?, ["alpha.png"]);
+        assert!(names("gone", Sort::Name)?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn rename_preserves_identity_and_refuses_conflicts_and_stale_sources() -> Result<()> {

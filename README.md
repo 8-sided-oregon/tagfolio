@@ -27,9 +27,13 @@ Press **/** to search. All positive terms must match. Prefix a term with `-` to 
 | `is:untagged` | Images waiting for their first tag |
 | `-is:untagged` | Images with at least one tag |
 
+Press **?** (Shift+/) to search filenames and directories with one regular expression. For example, `^scan_[0-9]+\.png$` matches filenames, `^Tokyo$` matches a directory name, and `(?i)tokyo/.*\.jpg$` matches JPEG paths under Tokyo regardless of case. The search checks each active copy and shows one matching path per image.
+
+Press **Enter** to apply the search in either view. Submitting a new search replaces the current filter. **Esc** or **C-g** cancels editing, or clears the active filter while browsing.
+
 ## Gallery and keyboard controls
 
-The gallery opens with thumbnails and a fitted preview of the selected image. Press **p** to hide or show the full image panel and **v** to switch between thumbnails and the filename list. Both views share the current selection and tag filter. Set `view = "list"` or `preview_panel = false` in the configuration to change the startup layout.
+The gallery opens with thumbnails and a fitted preview of the selected image. Press **p** to hide or show the full image panel and **v** to switch between thumbnails and the filename list. Both views share the current selection and search filter. Set `view = "list"` or `preview_panel = false` in the configuration to change the startup layout.
 
 In thumbnail view, **+** makes tiles larger and **-** makes them smaller. The grid keeps the selected image visible as it reflows. With the preview open, the arrow keys move its left and bottom edges. With the preview hidden, the arrows navigate the library. Sizes are remembered for the current session.
 
@@ -44,7 +48,8 @@ Emacs navigation works in both layouts. **C** means Ctrl and **M** means Alt.
 | Move between rows | k / j, C-p / C-n |
 | Page up / down | Page Up / Page Down, M-v / C-v |
 | First / last image | Home / End, g / G, M-< / M-> |
-| Search or clear search | / or C-s to search, Esc or C-g to clear |
+| Search by tag / filename or directory regex | / or C-s for tags, ? for regex |
+| Clear the active search | Esc or C-g |
 | Add / remove tags | a / d |
 | Copy the selected image / its absolute path | y / Shift-Y |
 | Open the selected file / edit its viewer command | o / Shift-O |
@@ -55,7 +60,7 @@ Emacs navigation works in both layouts. **C** means Ctrl and **M** means Alt.
 | Complete a tag | Tab |
 | Move within a prompt | C-a / C-e for start / end, C-b / C-f for characters, M-b / M-f for words |
 | Delete in a prompt | C-d forward, Backspace backward, C-k to end, C-u to clear |
-| Rescan, help, quit | Shift-R, ?, q or C-c |
+| Rescan, help, quit | Shift-R, F1, q or C-c |
 
 In either view, press **y** to copy the selected image to the system clipboard as a full-resolution PNG. Animated images use their first frame. Press **Shift-Y** to copy the absolute path as plain text. The status line reports when the copy finishes. On X11, install `xclip`. On Wayland, install `wl-clipboard` for `wl-copy`. On macOS, Tagfolio uses the system pasteboard.
 
