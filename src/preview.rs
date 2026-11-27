@@ -11,7 +11,10 @@ use std::{
     io::{BufReader, Cursor, Write},
 };
 
+pub const DECODE_LIMIT: u64 = 256 * 1024 * 1024;
+
 pub struct Preview {
+    pub is_gif: bool,
     width: u32,
     height: u32,
     png: Vec<u8>,
@@ -26,27 +29,24 @@ impl Preview {
     }
 
     fn render(source: &File, max_edge: Option<u32>) -> Result<Self> {
-        let mut decoder = ImageReader::new(BufReader::new(source))
-            .with_guessed_format()?
-            .into_decoder()?;
+        let reader = ImageReader::new(BufReader::new(source)).with_guessed_format()?;
+        let is_gif = reader.format() == Some(ImageFormat::Gif);
+        let mut decoder = reader.into_decoder()?;
         ensure!(
-            decoder.total_bytes() <= 256 * 1024 * 1024,
+            decoder.total_bytes() <= DECODE_LIMIT,
             "image exceeds the 256 MiB decode limit"
         );
         let orientation = decoder.orientation()?;
         let mut img = DynamicImage::from_decoder(decoder)?;
-        if let Some(cap) = max_edge
-            && img.width().max(img.height()) > cap
-        {
-            img = img.thumbnail(cap, cap);
+        if let Some(cap) = max_edge {
+            img = fit(img, cap);
         }
         img.apply_orientation(orientation);
-        let mut buffer = Cursor::new(Vec::new());
-        img.write_to(&mut buffer, ImageFormat::Png)?;
         Ok(Self {
+            is_gif,
             width: img.width(),
             height: img.height(),
-            png: buffer.into_inner(),
+            png: encode_png(&img)?,
         })
     }
 
@@ -58,7 +58,12 @@ impl Preview {
         let (width, height) = ImageReader::with_format(Cursor::new(&png), ImageFormat::Png)
             .into_dimensions()
             .ok()?;
-        (width > 0 && height > 0 && width.max(height) <= cap).then_some(Self { width, height, png })
+        (width > 0 && height > 0 && width.max(height) <= cap).then_some(Self {
+            width,
+            height,
+            png,
+            is_gif: false,
+        })
     }
 
     pub fn show(&self, out: &mut impl Write, area: Rect, cell: (f64, f64), id: u32) -> Result<()> {
@@ -84,25 +89,50 @@ impl Preview {
                 area.y + area.height.saturating_sub(rows) / 2
             )
         )?;
-        let mut chunks = self.png.chunks(3072).peekable();
-        let mut first = true;
-        while let Some(data) = chunks.next() {
-            write!(out, "\x1b_G")?;
-            if first {
-                write!(out, "a=T,f=100,t=d,i={id},C=1,{axis},")?;
-                first = false;
-            }
-            write!(
-                out,
-                "q=2,m={};{}\x1b\\",
-                u8::from(chunks.peek().is_some()),
-                STANDARD.encode(data)
-            )?;
-        }
+        send_png(
+            out,
+            &self.png,
+            &format!("a=T,f=100,t=d,i={id},C=1,{axis},"),
+            "",
+        )?;
         queue!(out, RestorePosition)?;
         out.flush()?;
         Ok(())
     }
+}
+
+pub fn fit(img: DynamicImage, cap: u32) -> DynamicImage {
+    if img.width().max(img.height()) > cap {
+        img.thumbnail(cap, cap)
+    } else {
+        img
+    }
+}
+
+pub fn encode_png(img: &DynamicImage) -> Result<Vec<u8>> {
+    let mut buffer = Cursor::new(Vec::new());
+    img.write_to(&mut buffer, ImageFormat::Png)?;
+    Ok(buffer.into_inner())
+}
+
+pub fn send_png(
+    out: &mut impl Write,
+    png: &[u8],
+    header: &str,
+    continuation: &str,
+) -> std::io::Result<()> {
+    let mut chunks = png.chunks(3072).peekable();
+    let mut keys = header;
+    while let Some(data) = chunks.next() {
+        write!(
+            out,
+            "\x1b_G{keys}q=2,m={};{}\x1b\\",
+            u8::from(chunks.peek().is_some()),
+            STANDARD.encode(data)
+        )?;
+        keys = continuation;
+    }
+    Ok(())
 }
 
 pub fn clear(out: &mut impl Write, id: u32) -> std::io::Result<()> {
@@ -117,6 +147,7 @@ mod tests {
     #[test]
     fn multi_chunk_transfer_round_trips_without_repeating_placement() -> Result<()> {
         let frame = Preview {
+            is_gif: false,
             width: 200,
             height: 100,
             png: (0..10_000).map(|i| i as u8).collect(),

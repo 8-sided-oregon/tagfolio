@@ -1,4 +1,5 @@
 use crate::{
+    animation,
     library::Stamp,
     preview::{self, Preview},
     thumbnail_cache::{EDGE, ThumbnailCache},
@@ -43,6 +44,8 @@ pub struct Placement {
 type Decoded = Result<Preview, String>;
 
 pub struct Pictures {
+    full_cap: u32,
+    animation: Option<Receiver<Result<Vec<u8>>>>,
     send: Sender<Vec<Asset>>,
     replies: Receiver<(Asset, Decoded)>,
     wanted: Vec<Asset>,
@@ -94,6 +97,8 @@ impl Pictures {
             }
         });
         Self {
+            full_cap,
+            animation: None,
             send,
             replies,
             wanted: vec![],
@@ -135,6 +140,9 @@ impl Pictures {
         // Slot IDs belong to this process and are stable while the viewport is unchanged.
         for (slot, old) in &self.drawn {
             if placements.get(*slot as usize) != Some(old) {
+                if !old.asset.thumbnail {
+                    self.animation = None;
+                }
                 preview::clear(out, kitty_id(*slot))?;
             }
         }
@@ -159,13 +167,39 @@ impl Pictures {
                 continue;
             }
             if let Some(Ok(img)) = self.cache.get(&placement.asset) {
-                img.show(out, placement.rect, cell, kitty_id(slot))?;
+                let id = kitty_id(slot);
+                img.show(out, placement.rect, cell, id)?;
+                if !placement.asset.thumbnail && img.is_gif {
+                    self.animation =
+                        Some(animation::start(placement.asset.clone(), self.full_cap, id));
+                }
                 self.drawn.insert(slot, placement.clone());
             }
         }
         Ok(())
     }
+    pub fn loading_animation(&self) -> bool {
+        self.animation.is_some()
+    }
+    pub fn write_animation(&mut self, out: &mut impl Write) -> io::Result<Option<String>> {
+        if let Some(frames) = &self.animation {
+            match frames.try_recv() {
+                Ok(Ok(packet)) => {
+                    out.write_all(&packet)?;
+                    out.flush()?;
+                }
+                Ok(Err(err)) => {
+                    self.animation = None;
+                    return Ok(Some(format!("GIF preview · {err:#}")));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.animation = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        Ok(None)
+    }
     pub fn clear(&mut self, out: &mut impl Write) -> io::Result<()> {
+        self.animation = None;
         for slot in self.drawn.keys() {
             preview::clear(out, kitty_id(*slot))?;
         }

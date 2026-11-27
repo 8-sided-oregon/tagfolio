@@ -898,7 +898,12 @@ pub fn run(db: Connection, cfg: Config) -> Result<()> {
             pictures.paint(&places, term.backend_mut())?;
             dirty = false;
         }
-        if event::poll(Duration::from_millis(80))? {
+        if let Some(error) = pictures.write_animation(term.backend_mut())? {
+            app.status = error;
+            dirty = true;
+        }
+        let wait_ms = if pictures.loading_animation() { 5 } else { 80 };
+        if event::poll(Duration::from_millis(wait_ms))? {
             match event::read()? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     let size = term.size()?;

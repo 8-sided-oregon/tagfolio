@@ -956,6 +956,7 @@ dependencies = [
  "base64",
  "blake3",
  "crossterm",
+ "gif",
  "image",
  "inotify",
  "ratatui",

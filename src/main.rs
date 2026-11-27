@@ -1,3 +1,4 @@
+mod animation;
 mod clipboard;
 mod config;
 mod editor;

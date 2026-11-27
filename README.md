@@ -33,7 +33,7 @@ Press **Enter** to apply the search in either view. Submitting a new search repl
 
 ## Gallery and keyboard controls
 
-The gallery opens with thumbnails and a fitted preview of the selected image. Press **p** to hide or show the full image panel and **v** to switch between thumbnails and the filename list. Both views share the current selection and search filter. Set `view = "list"` or `preview_panel = false` in the configuration to change the startup layout.
+The gallery opens with thumbnails and a fitted preview of the selected image. Select an animated GIF to play it in the preview pane. Thumbnails show the first frame. Press **p** to hide or show the full image panel and **v** to switch between thumbnails and the filename list. Both views share the current selection and search filter. Set `view = "list"` or `preview_panel = false` in the configuration to change the startup layout.
 
 In thumbnail view, **+** makes tiles larger and **-** makes them smaller. The grid keeps the selected image visible as it reflows. With the preview open, the arrow keys move its left and bottom edges. With the preview hidden, the arrows navigate the library. Sizes are remembered for the current session.
 
@@ -76,7 +76,7 @@ For example, enter `(?i)^scan_.*\.png$` and then `^Tokyo$` to select PNG scans i
 
 ## Directory indexing
 
-The gallery scans once at startup. On Linux, inotify reports image additions, moves, removals, completed writes, and changes to watched directories. Nearby events share a rescan, and arrivals during a scan queue another pass. An idle library does no periodic rescanning. On other Unix systems, use **Shift-R** to refresh after startup. It supports JPEG, PNG, WebP, GIF, and BMP, and displays the first frame of animated files. Scans and preview decoding run in the background. New images appear automatically. Identical files share one gallery entry and tag set. Content hashes let tags follow renames and moves. Removing all copies hides the entry, and scanning the same bytes again restores its tags. A changed file gets the tags associated with its new content.
+The gallery scans once at startup. On Linux, inotify reports image additions, moves, removals, completed writes, and changes to watched directories. Nearby events share a rescan, and arrivals during a scan queue another pass. An idle library does no periodic rescanning. On other Unix systems, use **Shift-R** to refresh after startup. It supports JPEG, PNG, WebP, GIF, and BMP. Scans and preview decoding run in the background. New images appear automatically. Identical files share one gallery entry and tag set. Content hashes let tags follow renames and moves. Removing all copies hides the entry, and scanning the same bytes again restores its tags. A changed file gets the tags associated with its new content.
 
 The scanner skips nested symbolic links. It continues past unreadable directories, files with unrecognized headers, and files changing during a scan. The status line shows the warning count and the first issue. If an image has a recognizable header but cannot be decoded, the preview displays an error and browsing remains available.
 
@@ -84,7 +84,7 @@ The scanner skips nested symbolic links. It continues past unreadable directorie
 
 See [config.example.toml](config.example.toml) for the complete settings. Paths support `~/` and paths relative to the configuration file. Configure `directories`, `recursive`, `include_hidden`, `extensions`, `watch`, `view`, `preview_panel`, `sort`, `preview_max_pixels`, and the optional `database` path. Set `watch = false` for startup and manual scans only. Older `scan_interval_seconds` settings still load. A positive value enables event watching on Linux and zero disables it. An explicit `watch` setting takes precedence. The sort options are `name` and `newest_added` (most recently indexed content first).
 
-Tagfolio saves thumbnails as you browse. Returning to a page or restarting the app reuses its encoded thumbnails. The cache is keyed by image content, so copies and renames share a thumbnail. The full-image panel loads from the original file.
+Tagfolio saves thumbnails as you browse. Returning to a page or restarting the app reuses its encoded thumbnails. The cache is keyed by image content, so copies and renames share a thumbnail. The full-image panel loads from the original file. For animated GIFs, Tagfolio streams frames to Kitty, which handles playback timing and looping. GIF frames with an unspecified delay display for 100 ms.
 
 The thumbnail cache is `$XDG_CACHE_HOME/tagfolio/thumbnails-v1.sqlite3`, defaulting to `~/.cache/tagfolio/thumbnails-v1.sqlite3`. Set `thumbnail_cache_dir` to choose another directory. To reclaim space, close Tagfolio and delete that cache file. Thumbnails regenerate on demand, and tags stay in the library database. If the cache is unavailable, the gallery generates thumbnails in memory.
 
