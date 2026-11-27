@@ -29,7 +29,7 @@ fn run() -> Result<()> {
         match arg.to_str() {
             Some("--help" | "-h") => {
                 println!(
-                    "tagfolio [--config PATH] [init-config | scan]\n\nOpen the gallery, write an example configuration, or index directories once.\nIn the gallery, press ? for controls."
+                    "tagfolio [--config PATH] [init-config | scan]\n\nOpen the gallery, write an example configuration, or index directories once.\nIn the gallery, press F1 for controls."
                 );
                 return Ok(());
             }
