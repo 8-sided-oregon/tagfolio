@@ -56,6 +56,50 @@ struct Prompt {
     kind: PromptKind,
     edit: Editor,
 }
+
+const TILE_SIZES: [(u16, u16); 7] = [
+    (10, 4),
+    (14, 5),
+    (18, 7),
+    (24, 9),
+    (32, 12),
+    (42, 16),
+    (56, 21),
+];
+
+struct Sizing {
+    zoom: usize,
+    gallery_width: u16,
+    list_width: u16,
+    preview_height: u16,
+}
+impl Default for Sizing {
+    fn default() -> Self {
+        Self {
+            zoom: 2,
+            gallery_width: 40,
+            list_width: 68,
+            preview_height: 100,
+        }
+    }
+}
+impl Sizing {
+    fn resize_preview(&mut self, view: View, key: K) -> bool {
+        let width = match view {
+            View::Gallery => &mut self.gallery_width,
+            View::List => &mut self.list_width,
+        };
+        match key {
+            K::Left => *width = (*width + 5).min(85),
+            K::Right => *width = width.saturating_sub(5).max(15),
+            K::Up => self.preview_height = self.preview_height.saturating_sub(10).max(20),
+            K::Down => self.preview_height = (self.preview_height + 10).min(100),
+            _ => return false,
+        }
+        true
+    }
+}
+
 struct App {
     clipboard: Clipboard,
     viewers: Viewers,
@@ -75,6 +119,7 @@ struct App {
     scan_due: Option<Instant>,
     view: View,
     side: bool,
+    sizing: Sizing,
 }
 impl App {
     fn refresh(&mut self) -> Result<()> {
@@ -312,6 +357,10 @@ impl App {
             }
             return Ok(true);
         }
+        if self.side && key.modifiers.is_empty() && self.sizing.resize_preview(self.view, key.code)
+        {
+            return Ok(true);
+        }
         let old = self.index;
         let last = self.items.len().saturating_sub(1);
         let id = self.items.get(old).map(|i| i.id);
@@ -391,6 +440,12 @@ impl App {
                     edit: self.query.clone().into(),
                 })
             }
+            K::Char('+') if self.view == View::Gallery => {
+                self.sizing.zoom = (self.sizing.zoom + 1).min(TILE_SIZES.len() - 1);
+            }
+            K::Char('-') if self.view == View::Gallery => {
+                self.sizing.zoom = self.sizing.zoom.saturating_sub(1);
+            }
             K::Char('a' | '+') => {
                 self.prompt = id.map(|i| Prompt {
                     kind: PromptKind::Add(i),
@@ -444,6 +499,7 @@ struct Panes {
     cols: usize,
     rows: usize,
     start: usize,
+    tile_size: (u16, u16),
 }
 impl Panes {
     fn new(area: Rect, app: &App) -> Self {
@@ -456,19 +512,27 @@ impl Panes {
         ])
         .areas(area);
         let [library, preview] = if app.side {
-            Layout::horizontal([
-                C::Percentage(if app.view == View::Gallery { 60 } else { 32 }),
-                C::Fill(1),
-            ])
-            .areas(body)
+            let width_percent = match app.view {
+                View::Gallery => app.sizing.gallery_width,
+                View::List => app.sizing.list_width,
+            };
+            let min_width = 5.min(body.width / 2);
+            let width =
+                percentage_of(body.width, width_percent).clamp(min_width, body.width - min_width);
+            let [library, mut preview] =
+                Layout::horizontal([C::Fill(1), C::Length(width)]).areas(body);
+            preview.height =
+                percentage_of(body.height, app.sizing.preview_height).max(3.min(body.height));
+            [library, preview]
         } else {
             [body, Rect::default()]
         };
         let inner = panel("").inner(library);
+        let tile_size = TILE_SIZES[app.sizing.zoom];
         let (cols, rows) = if app.view == View::Gallery {
             (
-                (inner.width / 18).max(1) as usize,
-                (inner.height / 7).max(1) as usize,
+                (inner.width / tile_size.0).max(1) as usize,
+                (inner.height / tile_size.1).max(1) as usize,
             )
         } else {
             (1, inner.height.max(1) as usize)
@@ -485,14 +549,21 @@ impl Panes {
             cols,
             rows,
             start,
+            tile_size,
         }
     }
     fn tile(&self, n: usize) -> (Rect, Rect) {
         let inner = panel("").inner(self.library);
-        let x = |col: usize| inner.x + (col * inner.width as usize / self.cols) as u16;
-        let y = |row: usize| inner.y + (row * inner.height as usize / self.rows) as u16;
+        let width = self.tile_size.0.min(inner.width);
+        let height = self.tile_size.1.min(inner.height);
+        let margin = (inner.width - self.cols as u16 * width) / 2;
         let (col, row) = (n % self.cols, n / self.cols);
-        let tile = Rect::new(x(col), y(row), x(col + 1) - x(col), y(row + 1) - y(row));
+        let tile = Rect::new(
+            inner.x + margin + col as u16 * width,
+            inner.y + row as u16 * height,
+            width,
+            height,
+        );
         let inner = panel("").inner(tile);
         (tile, inner)
     }
@@ -530,6 +601,9 @@ impl Panes {
         places
     }
 }
+fn percentage_of(total: u16, percent: u16) -> u16 {
+    ((u32::from(total) * u32::from(percent) + 50) / 100) as u16
+}
 fn asset(item: &Item, thumbnail: bool) -> Asset {
     Asset {
         hash: item.hash,
@@ -539,7 +613,7 @@ fn asset(item: &Item, thumbnail: bool) -> Asset {
     }
 }
 
-const HELP: &str = "Arrows / hjkl   Move through images\nC-n / C-p       Next / previous row\nC-f / C-b       Next / previous image\nC-v / M-v       Page forward / back\nM-< / M->       First / last image\nv               Gallery / filename list\np               Toggle full image panel\ny / Y           Copy image / absolute path\n/ or C-s        Search by tag\na / d           Add / remove tags\nB               Bulk tag by filename and directory regex\nt               Read all tags\no / O           Open image / edit viewer command\nr / R           Rename file / rescan directories\nq or C-c        Quit\n\nPrompts: C-a/e start/end, C-b/f move, M-b/f word, C-k kill to end, C-u clear, Tab complete, C-g cancel. M means Alt.\n\nAny key returns to the gallery.";
+const HELP: &str = "h j k l         Move through images\n+ / -           Larger / smaller thumbnails\n← / →           Widen / narrow preview\n↑ / ↓           Shorten / heighten preview\nArrows          Move when preview is hidden\nC-n / C-p       Next / previous row\nC-f / C-b       Next / previous image\nC-v / M-v       Page forward / back\nM-< / M->       First / last image\nv               Gallery / filename list\np               Toggle full image panel\ny / Y           Copy image / absolute path\n/ or C-s        Search by tag\na / d           Add / remove tags\nB               Bulk tag by filename and directory regex\nt               Read all tags\no / O           Open image / edit viewer command\nr / R           Rename file / rescan directories\nq or C-c        Quit\n\nPrompts: C-a/e start/end, C-b/f move, M-b/f word, C-k kill to end, C-u clear, Tab complete, C-g cancel. M means Alt.\n\nAny key returns to the gallery.";
 
 fn draw(f: &mut Frame, app: &App, p: &Panes, pictures: &Pictures) {
     let filter = if app.query.is_empty() {
@@ -697,10 +771,16 @@ fn draw(f: &mut Frame, app: &App, p: &Panes, pictures: &Pictures) {
         line.push_span(Span::raw(safe(after)));
         f.render_widget(Paragraph::new(line).scroll((0, offset)), p.input);
     } else {
+        let zoom = if app.view == View::Gallery {
+            "+/- zoom  "
+        } else {
+            ""
+        };
+        let arrows = if app.side { "resize preview" } else { "move" };
         f.render_widget(
-            Paragraph::new(
-                "v view  p panel  / search  a/d tags  B bulk tag  o/O open  r rename  y/Y copy  ? help  q quit",
-            ),
+            Paragraph::new(format!(
+                "{zoom}arrows {arrows}  p panel  v view  / search  a/d tags  ? help  q quit"
+            )),
             p.input,
         );
     }
@@ -732,6 +812,7 @@ pub fn run(db: Connection, cfg: Config) -> Result<()> {
         db,
         view: cfg.view,
         side: cfg.preview_panel,
+        sizing: Sizing::default(),
         cfg,
         items: vec![],
         index: 0,

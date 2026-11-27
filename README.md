@@ -31,12 +31,17 @@ Press **/** to search. All positive terms must match. Prefix a term with `-` to 
 
 The gallery opens with thumbnails and a fitted preview of the selected image. Press **p** to hide or show the full image panel and **v** to switch between thumbnails and the filename list. Both views share the current selection and tag filter. Set `view = "list"` or `preview_panel = false` in the configuration to change the startup layout.
 
-Emacs bindings work alongside the arrow keys and existing shortcuts. **C** means Ctrl and **M** means Alt.
+In thumbnail view, **+** makes tiles larger and **-** makes them smaller. The grid keeps the selected image visible as it reflows. With the preview open, the arrow keys move its left and bottom edges. With the preview hidden, the arrows navigate the library. Sizes are remembered for the current session.
+
+Emacs navigation works in both layouts. **C** means Ctrl and **M** means Alt.
 
 | Action | Keys |
 | --- | --- |
-| Move across images | ← / →, h / l, C-b / C-f |
-| Move between rows | ↑ / ↓, k / j, C-p / C-n |
+| Enlarge / shrink thumbnails | + / - |
+| Widen / narrow the preview | ← / → |
+| Shorten / lengthen the preview vertically | ↑ / ↓ |
+| Move across images | h / l, C-b / C-f |
+| Move between rows | k / j, C-p / C-n |
 | Page up / down | Page Up / Page Down, M-v / C-v |
 | First / last image | Home / End, g / G, M-< / M-> |
 | Search or clear search | / or C-s to search, Esc or C-g to clear |
