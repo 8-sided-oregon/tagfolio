@@ -65,7 +65,7 @@ Emacs navigation works in both layouts. **C** means Ctrl and **M** means Alt.
 | Copy the selected image / its absolute path | y / Shift-Y |
 | Open the selected file / edit its viewer command | o / Shift-O |
 | Rename the selected file | r |
-| Read all tags | t, then ↑ / ↓ to scroll |
+| Copy the selected file’s tags | t |
 | Bulk tag the library | B |
 | Submit / cancel a prompt | Enter / Esc or C-g |
 | Complete a tag | Tab |
@@ -73,7 +73,7 @@ Emacs navigation works in both layouts. **C** means Ctrl and **M** means Alt.
 | Delete in a prompt | C-d forward, Backspace backward, C-k to end, C-u to clear |
 | Rescan, help, quit | Shift-R, F1, q or C-c |
 
-In either view, press **y** to copy the selected image to the system clipboard as a full-resolution PNG. Animated images use their first frame. Press **Shift-Y** to copy the absolute path as plain text. The status line reports when the copy finishes. On X11, install `xclip`. On Wayland, install `wl-clipboard` for `wl-copy`. On macOS, Tagfolio uses the system pasteboard.
+In either view, press **y** to copy the selected image to the system clipboard as a full-resolution PNG. Animated images use their first frame. Press **Shift-Y** to copy the absolute path as plain text. Press **t** to copy all tags on the selected file as a space-separated line you can paste into a tag prompt. The status line reports when the copy finishes. On X11, install `xclip`. On Wayland, install `wl-clipboard` for `wl-copy`. On macOS, Tagfolio uses the system pasteboard.
 
 Set `IMAGE_VIEWER` in the environment that launches Tagfolio, for example `export IMAGE_VIEWER='feh --auto-zoom'`. Press **o** to launch that viewer with the selected image. **Shift-O** puts the same command in the minibuffer. Edit the program, flags, or path and press **Enter** to run it with `/bin/sh`. Filenames are quoted automatically. For paths containing control characters or invalid UTF-8, the command uses `"$1"` to pass the exact path. **Esc** or **C-g** cancels.
 

@@ -112,7 +112,6 @@ struct App {
     filter: Filter,
     prompt: Option<Prompt>,
     help: bool,
-    tag_scroll: Option<u16>,
     status: String,
     scan: Option<Receiver<Result<Report>>>,
     watcher: Option<Watcher>,
@@ -362,18 +361,6 @@ impl App {
             self.help = false;
             return Ok(true);
         }
-        if let Some(top) = &mut self.tag_scroll {
-            match code {
-                K::Down | K::Char('j') => {
-                    *top = top
-                        .saturating_add(1)
-                        .min(self.tags.len().saturating_sub(1) as u16)
-                }
-                K::Up | K::Char('k') => *top = top.saturating_sub(1),
-                _ => self.tag_scroll = None,
-            }
-            return Ok(true);
-        }
         if self.side && key.modifiers.is_empty() && self.sizing.resize_preview(self.view, key.code)
         {
             return Ok(true);
@@ -390,7 +377,6 @@ impl App {
                 self.restore_selection(id);
                 return Ok(true);
             }
-            K::Char('t') => self.tag_scroll = Some(0),
             K::Char('R') => self.start_scan(),
             K::Char('r') if key.modifiers.contains(KeyModifiers::SHIFT) => self.start_scan(),
             K::Char('r') => {
@@ -436,10 +422,15 @@ impl App {
                 }
             }
             K::Char('p') => self.side = !self.side,
-            K::Char('y' | 'Y') => {
+            K::Char('t' | 'y' | 'Y') => {
                 self.status = match self.items.get(old) {
+                    Some(_) if code == K::Char('t') && self.tags.is_empty() => {
+                        "No tags to copy".into()
+                    }
                     Some(item) => {
-                        let kind = if code == K::Char('Y')
+                        let kind = if code == K::Char('t') {
+                            CopyKind::Tags(self.tags.join(" "))
+                        } else if code == K::Char('Y')
                             || key.modifiers.contains(KeyModifiers::SHIFT)
                         {
                             CopyKind::Path
@@ -611,7 +602,7 @@ impl Panes {
     }
     fn placements(&self, app: &App) -> Vec<Placement> {
         let mut places = vec![];
-        if app.help || app.tag_scroll.is_some() {
+        if app.help {
             return places;
         }
         let preview = panel("").inner(self.preview);
@@ -656,7 +647,7 @@ fn asset(item: &Item, thumbnail: bool) -> Asset {
     }
 }
 
-const HELP: &str = "h j k l         Move through files\n+ / -           Larger / smaller thumbnails\n← / →           Widen / narrow preview\n↑ / ↓           Shorten / heighten preview\nArrows          Move when preview is hidden\nC-n / C-p       Next / previous row\nC-f / C-b       Next / previous file\nC-v / M-v       Page forward / back\nM-< / M->       First / last file\nv               Gallery / filename list\ns               Sort by filename, date added, or date modified\np               Toggle full image panel\ny / Y           Copy image / absolute path\n/ or C-s        Search by tag\n?               Search filenames and directories by regex\nF1              Show controls\na / d           Add / remove tags\nB               Bulk tag by filename and directory regex\nt               Read all tags\no / O           Open file / edit launch command\nr / R           Rename file / rescan directories\nq or C-c        Quit\n\nPrompts: C-a/e start/end, C-b/f move, M-b/f word, C-k kill to end, C-u clear, Tab complete, C-g cancel. M means Alt.\n\nAny key returns to the gallery.";
+const HELP: &str = "h j k l         Move through files\n+ / -           Larger / smaller thumbnails\n← / →           Widen / narrow preview\n↑ / ↓           Shorten / heighten preview\nArrows          Move when preview is hidden\nC-n / C-p       Next / previous row\nC-f / C-b       Next / previous file\nC-v / M-v       Page forward / back\nM-< / M->       First / last file\nv               Gallery / filename list\ns               Sort by filename, date added, or date modified\np               Toggle full image panel\ny / Y           Copy image / absolute path\n/ or C-s        Search by tag\n?               Search filenames and directories by regex\nF1              Show controls\na / d           Add / remove tags\nB               Bulk tag by filename and directory regex\nt               Copy selected tags\no / O           Open file / edit launch command\nr / R           Rename file / rescan directories\nq or C-c        Quit\n\nPrompts: C-a/e start/end, C-b/f move, M-b/f word, C-k kill to end, C-u clear, Tab complete, C-g cancel. M means Alt.\n\nAny key returns to the gallery.";
 
 fn draw(f: &mut Frame, app: &App, p: &Panes, pictures: &Pictures) {
     let filter = match &app.filter {
@@ -680,13 +671,6 @@ fn draw(f: &mut Frame, app: &App, p: &Panes, pictures: &Pictures) {
             Paragraph::new(HELP)
                 .block(panel(" Controls "))
                 .wrap(Wrap { trim: false }),
-            p.body,
-        );
-    } else if let Some(top) = app.tag_scroll {
-        f.render_widget(
-            Paragraph::new(app.tags.join("\n"))
-                .scroll((top, 0))
-                .block(panel(" Tags · ↑/↓ scroll · Esc back ")),
             p.body,
         );
     } else {
@@ -868,7 +852,6 @@ pub fn run(db: Connection, cfg: Config) -> Result<()> {
         filter: Filter::Tags(String::new()),
         prompt: None,
         help: false,
-        tag_scroll: None,
         status: String::new(),
         scan: None,
         watcher,

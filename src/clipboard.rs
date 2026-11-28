@@ -10,23 +10,24 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-#[derive(Clone, Copy)]
 pub enum CopyKind {
     Image,
     VideoFrame,
     Path,
+    Tags(String),
 }
 
 impl CopyKind {
-    fn name(self) -> &'static str {
+    fn name(&self) -> &'static str {
         match self {
             Self::Image => "image",
             Self::VideoFrame => "video frame",
             Self::Path => "path",
+            Self::Tags(_) => "tags",
         }
     }
 
-    fn payload(self, path: &Path) -> Result<Vec<u8>> {
+    fn payload(&self, path: &Path) -> Result<Vec<u8>> {
         match self {
             Self::Image => {
                 let source =
@@ -34,6 +35,7 @@ impl CopyKind {
                 Preview::full_size_png(&source)
             }
             Self::VideoFrame => crate::video::first_frame(path, None),
+            Self::Tags(tags) => Ok(tags.as_bytes().to_vec()),
             Self::Path => {
                 let text = path
                     .to_str()
@@ -56,7 +58,7 @@ impl Clipboard {
         let worker = thread::spawn(move || {
             while let Ok(job) = jobs.recv() {
                 let (kind, path) = jobs.try_iter().last().unwrap_or(job);
-                let copied = kind.payload(&path).and_then(|bytes| publish(kind, &bytes));
+                let copied = kind.payload(&path).and_then(|bytes| publish(&kind, &bytes));
                 let message = match copied {
                     Ok(()) => format!("Copied {} · {}", kind.name(), path.display()),
                     Err(err) => format!("Copy failed · {err:#}"),
@@ -74,12 +76,13 @@ impl Clipboard {
     }
 
     pub fn request(&self, kind: CopyKind, path: &Path) -> String {
+        let name = kind.name();
         if self
             .requests
             .as_ref()
             .is_some_and(|tx| tx.send((kind, path.to_owned())).is_ok())
         {
-            format!("Copying {}…", kind.name())
+            format!("Copying {name}…")
         } else {
             "Clipboard worker unavailable".into()
         }
@@ -125,14 +128,14 @@ fn pipe_to(program: &str, args: &[&str], bytes: &[u8]) -> Result<()> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn publish(kind: CopyKind, bytes: &[u8]) -> Result<()> {
+fn publish(kind: &CopyKind, bytes: &[u8]) -> Result<()> {
     use std::env;
     let has_display = |name| env::var_os(name).is_some_and(|v| !v.is_empty());
     let mut errors = Vec::new();
     if has_display("WAYLAND_DISPLAY") || has_display("WAYLAND_SOCKET") {
         let mime = match kind {
             CopyKind::Image | CopyKind::VideoFrame => "image/png",
-            CopyKind::Path => "text/plain;charset=utf-8",
+            CopyKind::Path | CopyKind::Tags(_) => "text/plain;charset=utf-8",
         };
         match pipe_to("wl-copy", &["--type", mime], bytes) {
             Ok(()) => return Ok(()),
@@ -142,7 +145,7 @@ fn publish(kind: CopyKind, bytes: &[u8]) -> Result<()> {
     if has_display("DISPLAY") {
         let target = match kind {
             CopyKind::Image | CopyKind::VideoFrame => "image/png",
-            CopyKind::Path => "UTF8_STRING",
+            CopyKind::Path | CopyKind::Tags(_) => "UTF8_STRING",
         };
         match pipe_to(
             "xclip",
@@ -158,7 +161,7 @@ fn publish(kind: CopyKind, bytes: &[u8]) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn publish(kind: CopyKind, bytes: &[u8]) -> Result<()> {
+fn publish(kind: &CopyKind, bytes: &[u8]) -> Result<()> {
     const SET_PASTEBOARD: &str = r#"
         ObjC.import('AppKit')
         function run(args) {
@@ -170,7 +173,7 @@ fn publish(kind: CopyKind, bytes: &[u8]) -> Result<()> {
     "#;
     let uti = match kind {
         CopyKind::Image | CopyKind::VideoFrame => "public.png",
-        CopyKind::Path => "public.utf8-plain-text",
+        CopyKind::Path | CopyKind::Tags(_) => "public.utf8-plain-text",
     };
     pipe_to(
         "/usr/bin/osascript",
