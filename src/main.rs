@@ -7,6 +7,7 @@ mod pictures;
 mod preview;
 mod thumbnail_cache;
 mod ui;
+mod video;
 mod viewer;
 mod watcher;
 

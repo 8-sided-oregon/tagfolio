@@ -17,6 +17,7 @@ use std::{
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct Asset {
+    pub video: bool,
     pub hash: [u8; 32],
     pub stamp: Stamp,
     pub path: PathBuf,
@@ -24,8 +25,19 @@ pub struct Asset {
 }
 impl Asset {
     fn decode(&self, full_cap: u32, cache: Option<&ThumbnailCache>) -> Result<Preview> {
+        let cap = if self.thumbnail { EDGE } else { full_cap };
         let source = fs::File::open(&self.path)?;
-        let img = Preview::decode(&source, if self.thumbnail { EDGE } else { full_cap })?;
+        let img = if self.video {
+            let png = crate::video::first_frame(&self.path, Some(cap))?;
+            anyhow::ensure!(
+                self.stamp.matches(fs::metadata(&self.path)),
+                "video changed during preview"
+            );
+            Preview::from_png(png, cap)
+                .ok_or_else(|| anyhow::anyhow!("invalid first-frame PNG from FFmpeg"))?
+        } else {
+            Preview::decode(&source, cap)?
+        };
         // Compare the file we actually read with the scan. A path can be replaced mid-decode.
         if self.thumbnail
             && let Some(cache) = cache
@@ -236,6 +248,7 @@ mod tests {
         let item = library::search(&db, "", config.sort)?.pop().unwrap();
         let cache = ThumbnailCache::open(&tmp.path().join("cache"))?;
         let mut asset = Asset {
+            video: false,
             hash: item.hash,
             stamp: item.stamp,
             path: item.path,

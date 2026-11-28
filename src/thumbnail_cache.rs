@@ -9,7 +9,7 @@ use std::{
 };
 
 pub const EDGE: u32 = 256;
-const DATABASE: &str = "thumbnails-v1.sqlite3";
+pub const DATABASE: &str = "thumbnails-v1.sqlite3";
 
 /// Shared by catalogs. The filename versions the rendering recipe, and the edge
 /// length is part of each key so a size change cannot serve a smaller image.
@@ -52,7 +52,7 @@ impl ThumbnailCache {
         if blake3::hash(&png).as_bytes() != &checksum {
             return None;
         }
-        Preview::from_cached_png(png, EDGE)
+        Preview::from_png(png, EDGE)
     }
 
     pub fn store(&self, hash: &[u8; 32], img: &Preview) -> Result<()> {

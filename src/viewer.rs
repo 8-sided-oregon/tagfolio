@@ -6,21 +6,26 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
-pub fn command(path: &Path) -> Result<String> {
+pub fn command(path: &Path, video: bool) -> Result<String> {
+    let (variable, example) = if video {
+        ("MEDIA_PLAYER", "mpv")
+    } else {
+        ("IMAGE_VIEWER", "feh")
+    };
     let viewer =
-        env::var("IMAGE_VIEWER").context("set IMAGE_VIEWER to a viewer, for example feh")?;
-    command_for(&viewer, path)
+        env::var(variable).with_context(|| format!("set {variable}, for example {example}"))?;
+    command_for(&viewer, path).with_context(|| format!("invalid {variable}"))
 }
 
 fn command_for(viewer: &str, path: &Path) -> Result<String> {
     let words = if Path::new(viewer).is_file() {
         vec![viewer.to_owned()]
     } else {
-        shlex::split(viewer).context("invalid quotes in IMAGE_VIEWER")?
+        shlex::split(viewer).context("invalid quotes in command")?
     };
     ensure!(
         words.first().is_some_and(|p| !p.is_empty()),
-        "set IMAGE_VIEWER to a viewer, for example feh"
+        "empty command"
     );
     let program = shlex::try_join(words.iter().map(String::as_str))?;
     // A positional argument preserves paths that can't be shown in a one-line UTF-8 editor.

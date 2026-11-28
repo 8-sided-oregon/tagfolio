@@ -13,6 +13,7 @@ use std::{
 #[derive(Clone, Copy)]
 pub enum CopyKind {
     Image,
+    VideoFrame,
     Path,
 }
 
@@ -20,6 +21,7 @@ impl CopyKind {
     fn name(self) -> &'static str {
         match self {
             Self::Image => "image",
+            Self::VideoFrame => "video frame",
             Self::Path => "path",
         }
     }
@@ -31,6 +33,7 @@ impl CopyKind {
                     File::open(path).with_context(|| format!("opening {}", path.display()))?;
                 Preview::full_size_png(&source)
             }
+            Self::VideoFrame => crate::video::first_frame(path, None),
             Self::Path => {
                 let text = path
                     .to_str()
@@ -128,7 +131,7 @@ fn publish(kind: CopyKind, bytes: &[u8]) -> Result<()> {
     let mut errors = Vec::new();
     if has_display("WAYLAND_DISPLAY") || has_display("WAYLAND_SOCKET") {
         let mime = match kind {
-            CopyKind::Image => "image/png",
+            CopyKind::Image | CopyKind::VideoFrame => "image/png",
             CopyKind::Path => "text/plain;charset=utf-8",
         };
         match pipe_to("wl-copy", &["--type", mime], bytes) {
@@ -138,7 +141,7 @@ fn publish(kind: CopyKind, bytes: &[u8]) -> Result<()> {
     }
     if has_display("DISPLAY") {
         let target = match kind {
-            CopyKind::Image => "image/png",
+            CopyKind::Image | CopyKind::VideoFrame => "image/png",
             CopyKind::Path => "UTF8_STRING",
         };
         match pipe_to(
@@ -166,7 +169,7 @@ fn publish(kind: CopyKind, bytes: &[u8]) -> Result<()> {
         }
     "#;
     let uti = match kind {
-        CopyKind::Image => "public.png",
+        CopyKind::Image | CopyKind::VideoFrame => "public.png",
         CopyKind::Path => "public.utf8-plain-text",
     };
     pipe_to(

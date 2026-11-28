@@ -1,6 +1,6 @@
 # Tagfolio
 
-Tagfolio is a keyboard-driven image gallery for Unix terminals that support the kitty graphics protocol. Browse thumbnails, inspect the selected image in a side panel, and search by tags. SQLite stores all tags and file associations. Tagging leaves the original image bytes, embedded metadata, and modification time intact.
+Tagfolio is a keyboard-driven image and video gallery for Unix terminals that support the kitty graphics protocol. Browse thumbnails, inspect the selected image in a side panel, and search by tags. SQLite stores all tags and file associations. Tagging leaves the original image bytes, embedded metadata, and modification time intact.
 
 ## Run
 
@@ -13,6 +13,14 @@ cargo build --release --locked
 ```
 
 Open the gallery directly in kitty or a compatible terminal. The initial directory is `~/Pictures`. Edit `~/.config/tagfolio/config.toml` to choose your folders, then restart the gallery. The `init-config` command writes the example only when the file does not already exist. The gallery also works with defaults if you skip this step.
+
+## Videos
+
+Install FFmpeg with both `ffprobe` and `ffmpeg` on your `PATH`, then set the player before launching Tagfolio, for example `export MEDIA_PLAYER='mpv --keep-open=yes'`.
+
+The scanner probes local files for a video stream. MP4, WebM, AVI, MKV, MOV, and other formats work according to your FFmpeg build. Both the cached thumbnail and the preview show the first decoded frame. Press **o** to open the original file in `MEDIA_PLAYER`, or **Shift-O** to edit that command. **y** copies the first frame as a PNG, and **Shift-Y** copies the file path. Images and animated GIFs still open in `IMAGE_VIEWER`.
+
+The existing `extensions` setting controls images. By default, video discovery also checks files with unusual or missing extensions. Set `video_extensions = ["mp4", "webm"]` to restrict candidates in a mixed directory, or `video_extensions = []` to turn video discovery off. Files containing only audio or album art are skipped.
 
 ## Search and tag
 
@@ -64,7 +72,7 @@ Emacs navigation works in both layouts. **C** means Ctrl and **M** means Alt.
 
 In either view, press **y** to copy the selected image to the system clipboard as a full-resolution PNG. Animated images use their first frame. Press **Shift-Y** to copy the absolute path as plain text. The status line reports when the copy finishes. On X11, install `xclip`. On Wayland, install `wl-clipboard` for `wl-copy`. On macOS, Tagfolio uses the system pasteboard.
 
-Set `IMAGE_VIEWER` in the environment that launches Tagfolio, for example `export IMAGE_VIEWER='feh --auto-zoom'`. Press **o** to launch that viewer with the selected file. **Shift-O** puts the same command in the minibuffer. Edit the program, flags, or path and press **Enter** to run it with `/bin/sh`. Filenames are quoted automatically. For paths containing control characters or invalid UTF-8, the command uses `"$1"` to pass the exact path. **Esc** or **C-g** cancels.
+Set `IMAGE_VIEWER` in the environment that launches Tagfolio, for example `export IMAGE_VIEWER='feh --auto-zoom'`. Press **o** to launch that viewer with the selected image. **Shift-O** puts the same command in the minibuffer. Edit the program, flags, or path and press **Enter** to run it with `/bin/sh`. Filenames are quoted automatically. For paths containing control characters or invalid UTF-8, the command uses `"$1"` to pass the exact path. **Esc** or **C-g** cancels.
 
 Press **r** to edit the selected filename, including its extension. **Enter** renames that file in its current directory. Existing destination names produce an error and leave the minibuffer open for correction. Tags stay with the image content. The library's extension and hidden-file filters apply to the new name. **Shift-R** rescans manually.
 
@@ -76,7 +84,7 @@ For example, enter `(?i)^scan_.*\.png$` and then `^Tokyo$` to select PNG scans i
 
 ## Directory indexing
 
-The gallery scans once at startup. On Linux, inotify reports image additions, moves, removals, completed writes, and changes to watched directories. Nearby events share a rescan, and arrivals during a scan queue another pass. An idle library does no periodic rescanning. On other Unix systems, use **Shift-R** to refresh after startup. It supports JPEG, PNG, WebP, GIF, and BMP. Scans and preview decoding run in the background. New images appear automatically. Identical files share one gallery entry and tag set. Content hashes let tags follow renames and moves. Removing all copies hides the entry, and scanning the same bytes again restores its tags. A changed file gets the tags associated with its new content.
+The gallery scans once at startup. On Linux, inotify reports media file additions, moves, removals, completed writes, and changes to watched directories. Nearby events share a rescan, and arrivals during a scan queue another pass. An idle library does no periodic rescanning. On other Unix systems, use **Shift-R** to refresh after startup. It supports JPEG, PNG, WebP, GIF, BMP, and local videos detected by FFmpeg. Scans and preview decoding run in the background. New images appear automatically. Identical files share one gallery entry and tag set. Content hashes let tags follow renames and moves. Removing all copies hides the entry, and scanning the same bytes again restores its tags. A changed file gets the tags associated with its new content.
 
 The scanner skips nested symbolic links. It continues past unreadable directories, files with unrecognized headers, and files changing during a scan. The status line shows the warning count and the first issue. If an image has a recognizable header but cannot be decoded, the preview displays an error and browsing remains available.
 

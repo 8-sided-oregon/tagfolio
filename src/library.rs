@@ -23,6 +23,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     db.busy_timeout(Duration::from_secs(5))?;
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;
         CREATE TABLE IF NOT EXISTS images(id INTEGER PRIMARY KEY, hash BLOB NOT NULL UNIQUE);
+        CREATE TABLE IF NOT EXISTS videos(image INTEGER PRIMARY KEY REFERENCES images(id));
         CREATE TABLE IF NOT EXISTS files(path BLOB PRIMARY KEY, image INTEGER NOT NULL REFERENCES images(id),
             size INTEGER NOT NULL, modified TEXT NOT NULL, active INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS files_by_image ON files(image,active);
@@ -84,19 +85,28 @@ impl Stamp {
 
 enum Identity {
     Known(i64),
-    Digest(blake3::Hash),
+    Digest(blake3::Hash, bool),
 }
 
-fn fingerprint(path: &Path, before: &Stamp) -> Result<blake3::Hash> {
+fn fingerprint(path: &Path, before: &Stamp, cfg: &Config) -> Result<Option<Identity>> {
     let mut reader = BufReader::new(fs::File::open(path)?);
-    image::guess_format(reader.fill_buf()?).context("unrecognized image header")?;
+    let recognized_image = image::guess_format(reader.fill_buf()?).is_ok();
+    let video = if recognized_image && cfg.accepts_extension(path) {
+        false
+    } else if cfg.accepts_video(path) && crate::video::has_video(path)? {
+        true
+    } else if cfg.accepts_extension(path) && !recognized_image {
+        bail!("unrecognized image header");
+    } else {
+        return Ok(None);
+    };
     let mut hasher = blake3::Hasher::new();
     std::io::copy(&mut reader, &mut hasher)?;
     ensure!(
         &stamp(&fs::metadata(path)?) == before,
         "file changed during scan"
     );
-    Ok(hasher.finalize())
+    Ok(Some(Identity::Digest(hasher.finalize(), video)))
 }
 
 const UPSERT_FILE: &str = "INSERT INTO files(path,image,size,modified,active) VALUES (?,?,?,?,?)
@@ -110,8 +120,8 @@ struct ScannedFile {
 }
 
 fn inspect_directories(db: &Connection, cfg: &Config) -> Result<(Report, Vec<ScannedFile>)> {
-    let known: HashMap<Vec<u8>, (Stamp, i64)> = db
-        .prepare("SELECT path,size,modified,image FROM files")?
+    let known: HashMap<Vec<u8>, (Stamp, i64, bool)> = db
+        .prepare("SELECT path,size,modified,image,EXISTS(SELECT 1 FROM videos v WHERE v.image=files.image) FROM files")?
         .query_map([], |r| {
             Ok((
                 r.get(0)?,
@@ -120,7 +130,7 @@ fn inspect_directories(db: &Connection, cfg: &Config) -> Result<(Report, Vec<Sca
                         size: r.get(1)?,
                         modified: r.get(2)?,
                     },
-                    r.get(3)?,
+                    r.get(3)?, r.get(4)?,
                 ),
             ))
         })?
@@ -156,7 +166,10 @@ fn inspect_directories(db: &Connection, cfg: &Config) -> Result<(Report, Vec<Sca
                 }
             };
             let path = entry.path();
-            if !entry.file_type().is_file() || !cfg.accepts_extension(path) {
+            if !entry.file_type().is_file()
+                || cfg.is_storage(path)
+                || !(cfg.accepts_extension(path) || cfg.accepts_video(path))
+            {
                 continue;
             }
             let key = path.as_os_str().as_bytes().to_vec();
@@ -166,13 +179,21 @@ fn inspect_directories(db: &Connection, cfg: &Config) -> Result<(Report, Vec<Sca
             let inspect = || -> Result<_> {
                 let info = stamp(&entry.metadata()?);
                 let identity = match known.get(&key) {
-                    Some((old, id)) if *old == info => Identity::Known(*id),
-                    _ => Identity::Digest(fingerprint(path, &info)?),
+                    Some((old, id, video)) if *old == info => {
+                        let allowed = if *video {
+                            cfg.accepts_video(path)
+                        } else {
+                            cfg.accepts_extension(path)
+                        };
+                        allowed.then_some(Identity::Known(*id))
+                    }
+                    _ => fingerprint(path, &info, cfg)?,
                 };
-                Ok((info, identity))
+                Ok(identity.map(|id| (info, id)))
             };
             match inspect() {
-                Ok((info, identity)) => records.push(ScannedFile {
+                Ok(None) => {}
+                Ok(Some((info, identity))) => records.push(ScannedFile {
                     path: key,
                     stamp: info,
                     identity,
@@ -214,12 +235,18 @@ pub fn scan(db: &mut Connection, cfg: &Config) -> Result<Report> {
     {
         let id = match identity {
             Identity::Known(id) => id,
-            Identity::Digest(hash) => {
+            Identity::Digest(hash, video) => {
                 let bytes = hash.as_bytes().as_slice();
                 tx.prepare_cached("INSERT INTO images(hash) VALUES (?) ON CONFLICT DO NOTHING")?
                     .execute([bytes])?;
-                tx.prepare_cached("SELECT id FROM images WHERE hash=?")?
-                    .query_row([bytes], |r| r.get(0))?
+                let id = tx
+                    .prepare_cached("SELECT id FROM images WHERE hash=?")?
+                    .query_row([bytes], |r| r.get(0))?;
+                if video {
+                    tx.prepare_cached("INSERT OR IGNORE INTO videos(image) VALUES (?)")?
+                        .execute([id])?;
+                }
+                id
             }
         };
         tx.prepare_cached("INSERT INTO scanned_paths VALUES (?)")?
@@ -339,6 +366,7 @@ pub fn completion(db: &Connection, prefix: &str) -> Result<Option<String>> {
 
 #[derive(Clone)]
 pub struct Item {
+    pub video: bool,
     pub id: i64,
     pub hash: [u8; 32],
     pub stamp: Stamp,
@@ -401,7 +429,12 @@ fn rename_exclusive(old: &Path, new: &Path) -> Result<()> {
 /// Publish both path changes together; the image ID owns the tag associations.
 pub fn record_rename(db: &mut Connection, cfg: &Config, item: &Item, new: &Path) -> Result<()> {
     let info = stamp(&fs::metadata(new)?);
-    let active = cfg.accepts_extension(new)
+    let allowed = if item.video {
+        cfg.accepts_video(new)
+    } else {
+        cfg.accepts_extension(new)
+    };
+    let active = allowed
         && (cfg.include_hidden
             || !new
                 .file_name()
@@ -445,6 +478,7 @@ impl Filter {
 
 fn read_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {
     Ok(Item {
+        video: row.get(5)?,
         id: row.get(0)?,
         path: std::ffi::OsString::from_vec(row.get(1)?).into(),
         hash: row.get(2)?,
@@ -463,7 +497,7 @@ fn sort_items(items: &mut [Item], sort: Sort) {
 
 fn search_paths(db: &Connection, pattern: &regex::bytes::Regex, sort: Sort) -> Result<Vec<Item>> {
     let mut stmt = db.prepare(
-        "SELECT i.id, f.path, i.hash, f.size, f.modified FROM images i JOIN files f ON f.image=i.id
+        "SELECT i.id, f.path, i.hash, f.size, f.modified, EXISTS(SELECT 1 FROM videos v WHERE v.image=i.id) FROM images i JOIN files f ON f.image=i.id
          WHERE f.active=1 ORDER BY i.id DESC, f.path",
     )?;
     let mut rows = stmt.query([])?;
@@ -492,7 +526,7 @@ fn search_paths(db: &Connection, pattern: &regex::bytes::Regex, sort: Sort) -> R
 pub fn search(db: &Connection, query: &str, sort: Sort) -> Result<Vec<Item>> {
     // SQLite takes the bare file columns from the row providing the unique minimum path.
     let mut sql = String::from(
-        "SELECT i.id, min(f.path), i.hash, f.size, f.modified FROM images i JOIN files f ON f.image=i.id WHERE f.active=1",
+        "SELECT i.id, min(f.path), i.hash, f.size, f.modified, EXISTS(SELECT 1 FROM videos v WHERE v.image=i.id) FROM images i JOIN files f ON f.image=i.id WHERE f.active=1",
     );
     let mut args = Vec::new();
     for (n, term) in query.split_whitespace().enumerate() {

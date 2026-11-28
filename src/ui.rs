@@ -156,7 +156,7 @@ impl App {
     }
     fn tick(&mut self) -> Result<bool> {
         if let Some(watcher) = &mut self.watcher {
-            match watcher.changed(&self.cfg) {
+            match watcher.changed(&self.cfg, &self.db) {
                 Ok(true) => {
                     self.scan_due
                         .get_or_insert_with(|| Instant::now() + Duration::from_millis(180));
@@ -246,7 +246,7 @@ impl App {
                 self.filter = filter;
                 self.index = 0;
                 self.load_tags()?;
-                self.status = format!("{} matching images", self.items.len());
+                self.status = format!("{} matching items", self.items.len());
             }
             PromptKind::BulkFile => {
                 let file = prompt.edit.text.clone();
@@ -272,7 +272,7 @@ impl App {
             }
             PromptKind::BulkTags(ref ids) => {
                 library::edit_many(&mut self.db, ids, &prompt.edit.text, true)?;
-                self.status = format!("Tagged {} matching images", ids.len());
+                self.status = format!("Tagged {} matching items", ids.len());
                 self.refresh()?;
             }
             PromptKind::Add(id) | PromptKind::Remove(id) => {
@@ -392,12 +392,12 @@ impl App {
                         edit: name.to_owned().into(),
                     });
                 } else {
-                    self.status = "No image selected".into();
+                    self.status = "No file selected".into();
                 }
             }
             K::Char('o' | 'O') => {
                 if let Some(item) = self.items.get(old) {
-                    match viewer::command(&item.path) {
+                    match viewer::command(&item.path, item.video) {
                         Ok(line)
                             if code == K::Char('O')
                                 || key.modifiers.contains(KeyModifiers::SHIFT) =>
@@ -416,7 +416,7 @@ impl App {
                         Err(e) => self.status = format!("{e:#}"),
                     }
                 } else {
-                    self.status = "No image selected".into();
+                    self.status = "No file selected".into();
                 }
             }
             K::Char('v') => {
@@ -434,12 +434,14 @@ impl App {
                             || key.modifiers.contains(KeyModifiers::SHIFT)
                         {
                             CopyKind::Path
+                        } else if item.video {
+                            CopyKind::VideoFrame
                         } else {
                             CopyKind::Image
                         };
                         self.clipboard.request(kind, &item.path)
                     }
-                    None => "No image selected".into(),
+                    None => "No file selected".into(),
                 };
             }
             K::Char('B') => {
@@ -637,6 +639,7 @@ fn percentage_of(total: u16, percent: u16) -> u16 {
 }
 fn asset(item: &Item, thumbnail: bool) -> Asset {
     Asset {
+        video: item.video,
         hash: item.hash,
         stamp: item.stamp.clone(),
         path: item.path.clone(),
@@ -644,18 +647,18 @@ fn asset(item: &Item, thumbnail: bool) -> Asset {
     }
 }
 
-const HELP: &str = "h j k l         Move through images\n+ / -           Larger / smaller thumbnails\n← / →           Widen / narrow preview\n↑ / ↓           Shorten / heighten preview\nArrows          Move when preview is hidden\nC-n / C-p       Next / previous row\nC-f / C-b       Next / previous image\nC-v / M-v       Page forward / back\nM-< / M->       First / last image\nv               Gallery / filename list\np               Toggle full image panel\ny / Y           Copy image / absolute path\n/ or C-s        Search by tag\n?               Search filenames and directories by regex\nF1              Show controls\na / d           Add / remove tags\nB               Bulk tag by filename and directory regex\nt               Read all tags\no / O           Open image / edit viewer command\nr / R           Rename file / rescan directories\nq or C-c        Quit\n\nPrompts: C-a/e start/end, C-b/f move, M-b/f word, C-k kill to end, C-u clear, Tab complete, C-g cancel. M means Alt.\n\nAny key returns to the gallery.";
+const HELP: &str = "h j k l         Move through files\n+ / -           Larger / smaller thumbnails\n← / →           Widen / narrow preview\n↑ / ↓           Shorten / heighten preview\nArrows          Move when preview is hidden\nC-n / C-p       Next / previous row\nC-f / C-b       Next / previous file\nC-v / M-v       Page forward / back\nM-< / M->       First / last file\nv               Gallery / filename list\np               Toggle full image panel\ny / Y           Copy image / absolute path\n/ or C-s        Search by tag\n?               Search filenames and directories by regex\nF1              Show controls\na / d           Add / remove tags\nB               Bulk tag by filename and directory regex\nt               Read all tags\no / O           Open file / edit launch command\nr / R           Rename file / rescan directories\nq or C-c        Quit\n\nPrompts: C-a/e start/end, C-b/f move, M-b/f word, C-k kill to end, C-u clear, Tab complete, C-g cancel. M means Alt.\n\nAny key returns to the gallery.";
 
 fn draw(f: &mut Frame, app: &App, p: &Panes, pictures: &Pictures) {
     let filter = match &app.filter {
-        Filter::Tags(tags) if tags.is_empty() => "all images".to_string(),
+        Filter::Tags(tags) if tags.is_empty() => "all files".to_string(),
         Filter::Tags(tags) => safe(tags),
         Filter::Path(pattern) => format!("path regex · {}", safe(pattern.as_str())),
     };
     f.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(" TAGFOLIO  ", accent(MINT)),
-            Span::raw(format!("{} images  /  {filter}", app.items.len())),
+            Span::raw(format!("{} files  /  {filter}", app.items.len())),
         ])),
         p.header,
     );
@@ -690,7 +693,7 @@ fn draw(f: &mut Frame, app: &App, p: &Panes, pictures: &Pictures) {
             let msg = if app.scan.is_some() {
                 "Scanning…"
             } else if app.filter.is_empty() {
-                "No images. Check your configured directories."
+                "No media files. Check your configured directories."
             } else {
                 "No matches. Esc clears search."
             };
@@ -744,7 +747,7 @@ fn draw(f: &mut Frame, app: &App, p: &Panes, pictures: &Pictures) {
                 .unwrap_or("");
             f.render_widget(
                 Paragraph::new(safe(msg))
-                    .block(panel(" Full image "))
+                    .block(panel(" Preview "))
                     .wrap(Wrap { trim: true }),
                 p.preview,
             );
@@ -788,7 +791,7 @@ fn draw(f: &mut Frame, app: &App, p: &Panes, pictures: &Pictures) {
             PromptKind::Remove(_) => "Remove tags".into(),
             PromptKind::BulkFile => "Filename regex (optional)".into(),
             PromptKind::BulkDirectory(_) => "Directory regex (optional)".into(),
-            PromptKind::BulkTags(ids) => format!("Add tags to {} images", ids.len()),
+            PromptKind::BulkTags(ids) => format!("Add tags to {} items", ids.len()),
         };
         let (before, after) = prompt.edit.text.split_at(prompt.edit.cursor);
         let mut line = Line::from(vec![

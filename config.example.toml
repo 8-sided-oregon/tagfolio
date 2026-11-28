@@ -2,7 +2,12 @@
 directories = ["~/Pictures"]
 recursive = true
 include_hidden = false
+# Still-image and GIF extensions. Video discovery is independent.
 extensions = ["jpg", "jpeg", "png", "webp", "gif", "bmp"]
+
+# By default, ffprobe detects local videos by content, including extensionless files.
+# Set a list to restrict video discovery, or [] to disable it.
+# video_extensions = ["mp4", "webm", "avi", "mkv", "mov"]
 
 # Always scan on launch. On Linux, watch for filesystem changes with inotify.
 watch = true

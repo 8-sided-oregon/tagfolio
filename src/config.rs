@@ -63,6 +63,7 @@ pub struct Config {
     pub recursive: bool,
     pub include_hidden: bool,
     pub extensions: Vec<String>,
+    pub video_extensions: Option<Vec<String>>,
     pub watch: Option<bool>,
     pub(crate) scan_interval_seconds: Option<u64>,
     pub view: View,
@@ -80,6 +81,7 @@ impl Default for Config {
             recursive: true,
             include_hidden: false,
             extensions: FORMATS.iter().map(|s| s.to_string()).collect(),
+            video_extensions: None,
             watch: None,
             scan_interval_seconds: None,
             view: View::Gallery,
@@ -109,6 +111,36 @@ impl Config {
         path.extension()
             .and_then(|e| e.to_str())
             .is_some_and(|ext| self.extensions.iter().any(|x| x.eq_ignore_ascii_case(ext)))
+    }
+
+    pub fn accepts_video(&self, path: &Path) -> bool {
+        self.video_extensions.as_ref().is_none_or(|extensions| {
+            path.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| extensions.iter().any(|s| s.eq_ignore_ascii_case(ext)))
+        })
+    }
+
+    pub fn is_storage(&self, path: &Path) -> bool {
+        let sqlite_file = |db: &Path| {
+            path == db
+                || (path.parent() == db.parent()
+                    && path
+                        .file_name()
+                        .zip(db.file_name())
+                        .is_some_and(|(name, base)| {
+                            matches!(
+                                name.as_encoded_bytes()
+                                    .strip_prefix(base.as_encoded_bytes()),
+                                Some(b"-wal" | b"-shm" | b"-journal")
+                            )
+                        }))
+        };
+        sqlite_file(&self.database)
+            || self
+                .thumbnail_cache_dir
+                .as_ref()
+                .is_some_and(|dir| sqlite_file(&dir.join(crate::thumbnail_cache::DATABASE)))
     }
 
     pub fn load(path: &Path, explicit: bool) -> Result<Self> {
@@ -143,6 +175,9 @@ impl Config {
             if !FORMATS.contains(&ext.as_str()) {
                 bail!("unsupported image extension {ext:?}")
             }
+        }
+        for ext in cfg.video_extensions.iter_mut().flatten() {
+            *ext = ext.trim_start_matches('.').to_ascii_lowercase();
         }
         if !(64..=4096).contains(&cfg.preview_max_pixels) {
             bail!("preview_max_pixels must be between 64 and 4096")

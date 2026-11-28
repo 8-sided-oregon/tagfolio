@@ -54,7 +54,7 @@ impl Preview {
         &self.png
     }
 
-    pub fn from_cached_png(png: Vec<u8>, cap: u32) -> Option<Self> {
+    pub fn from_png(png: Vec<u8>, cap: u32) -> Option<Self> {
         let (width, height) = ImageReader::with_format(Cursor::new(&png), ImageFormat::Png)
             .into_dimensions()
             .ok()?;
