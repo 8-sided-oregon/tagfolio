@@ -45,6 +45,25 @@ pub fn write_example(path: &Path) -> Result<()> {
 pub enum Sort {
     Name,
     NewestAdded,
+    NewestModified,
+}
+
+impl Sort {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Name => Self::NewestAdded,
+            Self::NewestAdded => Self::NewestModified,
+            Self::NewestModified => Self::Name,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Name => "Filename A–Z",
+            Self::NewestAdded => "Added · newest first",
+            Self::NewestModified => "Modified · newest first",
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Deserialize)]

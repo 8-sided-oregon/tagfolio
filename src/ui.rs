@@ -126,12 +126,15 @@ impl App {
     fn refresh(&mut self) -> Result<()> {
         let old = self.items.get(self.index).map(|i| i.id);
         self.items = self.filter.items(&self.db, self.cfg.sort)?;
+        self.restore_selection(old);
+        self.load_tags()
+    }
+    fn restore_selection(&mut self, id: Option<i64>) {
         self.index = self
             .items
             .iter()
-            .position(|i| Some(i.id) == old)
+            .position(|i| Some(i.id) == id)
             .unwrap_or(self.index.min(self.items.len().saturating_sub(1)));
-        self.load_tags()
     }
     fn load_tags(&mut self) -> Result<()> {
         self.tags = match self.items.get(self.index) {
@@ -381,6 +384,12 @@ impl App {
         match code {
             K::Char('q') => return Ok(false),
             K::F(1) => self.help = true,
+            K::Char('s') => {
+                self.cfg.sort = self.cfg.sort.next();
+                library::sort_items(&mut self.items, self.cfg.sort);
+                self.restore_selection(id);
+                return Ok(true);
+            }
             K::Char('t') => self.tag_scroll = Some(0),
             K::Char('R') => self.start_scan(),
             K::Char('r') if key.modifiers.contains(KeyModifiers::SHIFT) => self.start_scan(),
@@ -647,7 +656,7 @@ fn asset(item: &Item, thumbnail: bool) -> Asset {
     }
 }
 
-const HELP: &str = "h j k l         Move through files\n+ / -           Larger / smaller thumbnails\n← / →           Widen / narrow preview\n↑ / ↓           Shorten / heighten preview\nArrows          Move when preview is hidden\nC-n / C-p       Next / previous row\nC-f / C-b       Next / previous file\nC-v / M-v       Page forward / back\nM-< / M->       First / last file\nv               Gallery / filename list\np               Toggle full image panel\ny / Y           Copy image / absolute path\n/ or C-s        Search by tag\n?               Search filenames and directories by regex\nF1              Show controls\na / d           Add / remove tags\nB               Bulk tag by filename and directory regex\nt               Read all tags\no / O           Open file / edit launch command\nr / R           Rename file / rescan directories\nq or C-c        Quit\n\nPrompts: C-a/e start/end, C-b/f move, M-b/f word, C-k kill to end, C-u clear, Tab complete, C-g cancel. M means Alt.\n\nAny key returns to the gallery.";
+const HELP: &str = "h j k l         Move through files\n+ / -           Larger / smaller thumbnails\n← / →           Widen / narrow preview\n↑ / ↓           Shorten / heighten preview\nArrows          Move when preview is hidden\nC-n / C-p       Next / previous row\nC-f / C-b       Next / previous file\nC-v / M-v       Page forward / back\nM-< / M->       First / last file\nv               Gallery / filename list\ns               Sort by filename, date added, or date modified\np               Toggle full image panel\ny / Y           Copy image / absolute path\n/ or C-s        Search by tag\n?               Search filenames and directories by regex\nF1              Show controls\na / d           Add / remove tags\nB               Bulk tag by filename and directory regex\nt               Read all tags\no / O           Open file / edit launch command\nr / R           Rename file / rescan directories\nq or C-c        Quit\n\nPrompts: C-a/e start/end, C-b/f move, M-b/f word, C-k kill to end, C-u clear, Tab complete, C-g cancel. M means Alt.\n\nAny key returns to the gallery.";
 
 fn draw(f: &mut Frame, app: &App, p: &Panes, pictures: &Pictures) {
     let filter = match &app.filter {
@@ -658,7 +667,11 @@ fn draw(f: &mut Frame, app: &App, p: &Panes, pictures: &Pictures) {
     f.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(" TAGFOLIO  ", accent(MINT)),
-            Span::raw(format!("{} files  /  {filter}", app.items.len())),
+            Span::raw(format!(
+                "{} files  /  {}  /  {filter}",
+                app.items.len(),
+                app.cfg.sort.label()
+            )),
         ])),
         p.header,
     );
@@ -814,7 +827,7 @@ fn draw(f: &mut Frame, app: &App, p: &Panes, pictures: &Pictures) {
         let arrows = if app.side { "resize preview" } else { "move" };
         f.render_widget(
             Paragraph::new(format!(
-                "/ tags  ? path regex  F1 help  {zoom}arrows {arrows}  p panel  v view  a/d tags  q quit"
+                "s sort  / tags  ? path regex  F1 help  {zoom}arrows {arrows}  p panel  v view  a/d tags  q quit"
             )),
             p.input,
         );

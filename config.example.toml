@@ -14,7 +14,7 @@ watch = true
 # Choose "gallery" for thumbnails or "list" for filenames.
 view = "gallery"
 preview_panel = true
-# Choose "name" or "newest_added".
+# Initial sort order. Choose "name", "newest_added", or "newest_modified".
 sort = "name"
 # Maximum pixel length of the preview's longest edge.
 preview_max_pixels = 1400

@@ -2,6 +2,7 @@ use crate::config::{Config, Sort};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use std::{
+    cmp::Reverse,
     collections::{HashMap, HashSet},
     fmt, fs,
     io::{BufRead, BufReader},
@@ -78,6 +79,12 @@ fn stamp(meta: &fs::Metadata) -> Stamp {
 }
 
 impl Stamp {
+    fn mtime(&self) -> Option<(i64, u32)> {
+        // The catalog stores dev:ino:mtime_sec:mtime_nsec:ctime_sec:ctime_nsec.
+        let mut fields = self.modified.split(':').skip(2);
+        Some((fields.next()?.parse().ok()?, fields.next()?.parse().ok()?))
+    }
+
     pub fn matches(&self, metadata: std::io::Result<fs::Metadata>) -> bool {
         metadata.is_ok_and(|m| stamp(&m) == *self)
     }
@@ -489,9 +496,11 @@ fn read_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {
     })
 }
 
-fn sort_items(items: &mut [Item], sort: Sort) {
-    if matches!(sort, Sort::Name) {
-        items.sort_by_cached_key(|i| (i.name().to_lowercase(), i.path.clone()));
+pub fn sort_items(items: &mut [Item], sort: Sort) {
+    match sort {
+        Sort::Name => items.sort_by_cached_key(|i| (i.name().to_lowercase(), i.path.clone())),
+        Sort::NewestAdded => items.sort_unstable_by_key(|i| Reverse(i.id)),
+        Sort::NewestModified => items.sort_by_cached_key(|i| Reverse((i.stamp.mtime(), i.id))),
     }
 }
 
@@ -548,7 +557,7 @@ pub fn search(db: &Connection, query: &str, sort: Sort) -> Result<Vec<Item>> {
         }
         sql.push(')');
     }
-    sql.push_str(" GROUP BY i.id ORDER BY i.id DESC");
+    sql.push_str(" GROUP BY i.id");
     let mut items = db
         .prepare(&sql)?
         .query_map(params_from_iter(args), read_item)?
@@ -573,16 +582,16 @@ mod tests {
                 params![id, [id as u8; 32]],
             )?;
         }
-        for (id, path, active) in [
-            (1, "/elsewhere/draft.png", true),
-            (1, "/trips/Tokyo/night/alpha.png", true),
-            (1, "/trips/Tokyo/night/copy.png", true),
-            (2, "/trips/Tokyo/beta.JPG", true),
-            (3, "/trips/Tokyo/gone.png", false),
+        for (id, path, modified, active) in [
+            (1, "/elsewhere/draft.png", "7:1:-1:0:99:0", true),
+            (1, "/trips/Tokyo/night/alpha.png", "1:2:4:100:2:0", true),
+            (1, "/trips/Tokyo/night/copy.png", "1:3:0:0:3:0", true),
+            (2, "/trips/Tokyo/beta.JPG", "9:4:4:9:55:0", true),
+            (3, "/trips/Tokyo/gone.png", "9:5:99:0:99:0", false),
         ] {
             db.execute(
-                "INSERT INTO files VALUES (?,?,1,'',?)",
-                params![path.as_bytes(), id, active],
+                "INSERT INTO files VALUES (?,?,1,?,?)",
+                params![path.as_bytes(), id, modified, active],
             )?;
         }
         let names = |pattern: &str, sort| -> Result<Vec<String>> {
@@ -594,6 +603,15 @@ mod tests {
             )
         };
         assert_eq!(names("^Tokyo$", Sort::Name)?, ["alpha.png", "beta.JPG"]);
+        assert_eq!(
+            names("^Tokyo$", Sort::NewestModified)?,
+            ["alpha.png", "beta.JPG"]
+        );
+        let catalog = search(&db, "is:untagged", Sort::NewestModified)?;
+        assert_eq!(
+            catalog.iter().map(Item::name).collect::<Vec<_>>(),
+            ["beta.JPG", "draft.png"]
+        );
         assert_eq!(
             names("^Tokyo$", Sort::NewestAdded)?,
             ["beta.JPG", "alpha.png"]

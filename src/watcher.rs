@@ -85,6 +85,7 @@ mod platform {
         }
         fn add(&mut self, path: &Path) {
             let mask = W::CREATE
+                | W::ATTRIB
                 | W::CLOSE_WRITE
                 | W::MOVED_TO
                 | W::MOVED_FROM
