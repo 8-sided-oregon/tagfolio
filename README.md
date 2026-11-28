@@ -4,7 +4,7 @@ Tagfolio is a keyboard-driven image and video gallery for Unix terminals that su
 
 ## Disclaimer
 
-This project was vibeslopped up with the slop machine GPT-6.2 Astra on high sloppin' capabilities. Only God and Sam Altman knows how this project functions. As a corollary, this project is entirely within the public domain. Please feel free to use it for whatever you'd like.
+This project was vibeslopped up with the slop machine GPT-6.2 Astra on high sloppin' capabilities. Only God and Sam Altman knows how this project functions. As a corollary, this project is entirely within the public domain (except for the files in /assets/). Please feel free to use it for whatever you'd like.
 
 ## Images
 
