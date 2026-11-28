@@ -811,7 +811,7 @@ fn draw(f: &mut Frame, app: &App, p: &Panes, pictures: &Pictures) {
         let arrows = if app.side { "resize preview" } else { "move" };
         f.render_widget(
             Paragraph::new(format!(
-                "s sort  / tags  ? path regex  F1 help  {zoom}arrows {arrows}  p panel  v view  a/d tags  q quit"
+                "F1 help / tag search ? path search s sort a/d tags q quit"
             )),
             p.input,
         );

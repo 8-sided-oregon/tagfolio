@@ -2,6 +2,16 @@
 
 Tagfolio is a keyboard-driven image and video gallery for Unix terminals that support the kitty graphics protocol. Browse thumbnails, inspect the selected image in a side panel, and search by tags. SQLite stores all tags and file associations. Tagging leaves the original image bytes, embedded metadata, and modification time intact.
 
+## Disclaimer
+
+This project was vibeslopped up with the slop machine GPT-6.2 Astra on high sloppin' capabilities. Only God and Sam Altman knows how this project functions.
+
+## Images
+
+![Example 1](/assets/example_1.png)
+
+![Example 2](/assets/example_2.png)
+
 ## Run
 
 With a Rust toolchain and a C compiler installed, run these commands from the repository. SQLite is bundled.
